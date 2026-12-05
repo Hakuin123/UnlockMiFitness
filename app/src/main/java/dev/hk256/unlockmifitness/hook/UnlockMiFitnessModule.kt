@@ -1,0 +1,1163 @@
+package dev.hk256.unlockmifitness.hook
+
+import android.app.ActivityManager
+import android.app.Application
+import android.app.NotificationManager
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.content.SharedPreferences
+import android.database.ContentObserver
+import android.os.Build
+import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.os.Process
+import android.os.SystemClock
+import android.provider.Settings
+import android.util.Log
+import android.view.View
+import dev.hk256.unlockmifitness.common.PrefsContract
+import io.github.libxposed.api.XposedInterface
+import io.github.libxposed.api.XposedModule
+import io.github.libxposed.api.XposedModuleInterface
+import java.lang.ref.WeakReference
+import java.lang.reflect.Field
+import java.lang.reflect.Method
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
+
+/**
+ * 基于 libxposed API 102 的核心模块入口。
+ *
+ * 设计原则：
+ * 1. 绝不全局篡改 RomUtils.isXiaomi() / AppUtil.supportMiuiFunction()，防止触发宿主系统签名校验崩溃、
+ *    MIUI 私有权限跳转崩溃或日历私有扩展列读取异常；
+ * 2. 采用直接返回值拦截 + ThreadLocal 调用栈局部作用域放行，使品牌伪装严格收敛在目标方法调用链内部；
+ * 3. 对外层包裹方法执行 deoptimize，防止 Android ART AOT/JIT 内联导致基础守卫钩子被绕过。
+ */
+class UnlockMiFitnessModule() : XposedModule() {
+
+    // 使用原生 ThreadLocal 并在归零时立即 remove()，避免残留引用阻碍 API 102 热重载回收旧 ClassLoader
+    private val xiaomiScopeDepth = ThreadLocal<Int>()
+    private val miuiFuncScopeDepth = ThreadLocal<Int>()
+    private val suppressInitForegroundResetDepth = ThreadLocal<Int>()
+    private val inGetDeviceZenRulesDepth = ThreadLocal<Int>()
+
+    // B2 勿扰双向同步运行态：防重复注册、防手环与手机互相触发乒乓回环、以及热重载时干净释放资源
+    private val zenListenerRegistered = AtomicBoolean(false)
+    @Volatile
+    private var zenRegisteredAppRef: WeakReference<Application>? = null
+    @Volatile
+    private var zenBroadcastReceiver: BroadcastReceiver? = null
+    @Volatile
+    private var zenContentObserver: ContentObserver? = null
+    @Volatile
+    private var zenSyncExecutor: ExecutorService? = null
+    @Volatile
+    private var lastKnownPhoneDndState: Boolean? = null
+    @Volatile
+    private var lastPhoneDndUpdateSec: Int = 0
+    @Volatile
+    private var suppressPhoneToBandUntilMs: Long = 0L
+    @Volatile
+    private var suppressedExpectedDndState: Boolean? = null
+
+    @Volatile
+    private var cachedRemotePrefs: SharedPreferences? = null
+
+    override fun onModuleLoaded(param: XposedModuleInterface.ModuleLoadedParam) {
+        if (param.isSystemServer) {
+            // 本模块仅需作用于小米运动健康应用进程，在 system_server 中主动脱离后续回调以节约开销
+            detach()
+            return
+        }
+        log(
+            Log.INFO,
+            TAG,
+            "UnlockMiFitness 已注入进程 ${param.processName} (框架: $frameworkName $frameworkVersion, API $apiVersion)"
+        )
+    }
+
+    override fun onPackageReady(param: XposedModuleInterface.PackageReadyParam) {
+        if (param.packageName != PrefsContract.TARGET_PACKAGE) {
+            return
+        }
+        val processName = param.applicationInfo.processName ?: param.packageName
+        installAllHooks(param.classLoader, processName)
+    }
+
+    override fun onHotReloading(param: XposedModuleInterface.HotReloadingParam): Boolean {
+        xiaomiScopeDepth.remove()
+        miuiFuncScopeDepth.remove()
+        suppressInitForegroundResetDepth.remove()
+        inGetDeviceZenRulesDepth.remove()
+        unregisterZenModeBridge()
+        cachedRemotePrefs = null
+        return true
+    }
+
+    override fun onHotReloaded(param: XposedModuleInterface.HotReloadedParam) {
+        val oldHandles = param.oldHookHandles
+        val targetClassLoader = oldHandles.firstOrNull()?.executable?.declaringClass?.classLoader
+        oldHandles.forEach { it.unhook() }
+        if (targetClassLoader != null) {
+            log(Log.INFO, TAG, "模块触发热重载，正在进程 ${param.processName} 中重新挂载全部 Hook")
+            installAllHooks(targetClassLoader, param.processName)
+        }
+    }
+
+    private fun installAllHooks(classLoader: ClassLoader, processName: String) {
+        installScopeGuards(classLoader)
+        installSportVlogHook(classLoader, processName)
+        installStrangeCallFilterHooks(classLoader)
+        installCalendarSyncHook(classLoader)
+        installBatteryFullNotifyHook(classLoader)
+        installSleepSnoreHooks(classLoader)
+        installZenModeSyncHooks(classLoader)
+        log(Log.INFO, TAG, "进程 $processName 的 A1-A5 与 B2 钩子挂载完毕")
+    }
+
+    /**
+     * 挂载基础局部守卫：平时完全透传原方法，仅当外层目标方法开启对应 ThreadLocal 作用域时才局部返回 true。
+     */
+    private fun installScopeGuards(classLoader: ClassLoader) {
+        hookSafely("RomUtils.isXiaomi") {
+            val romUtilsClass = Class.forName("com.xiaomi.fitness.common.utils.RomUtils", false, classLoader)
+            val isXiaomiMethod = romUtilsClass.getDeclaredMethod("isXiaomi")
+            hook(isXiaomiMethod)
+                .setId("guard_rom_is_xiaomi")
+                .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                .intercept { chain ->
+                    if ((xiaomiScopeDepth.get() ?: 0) > 0 ||
+                        isFeatureEnabled(PrefsContract.KEY_FORCE_GLOBAL_XIAOMI, defaultValue = false)
+                    ) {
+                        true
+                    } else {
+                        chain.proceed()
+                    }
+                }
+        }
+
+        hookSafely("AppUtil.supportMiuiFunction") {
+            val appUtilClass = Class.forName("com.xiaomi.fitness.common.utils.AppUtil", false, classLoader)
+            val supportMiuiMethod = appUtilClass.getDeclaredMethod("supportMiuiFunction")
+            hook(supportMiuiMethod)
+                .setId("guard_app_support_miui_function")
+                .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                .intercept { chain ->
+                    if ((miuiFuncScopeDepth.get() ?: 0) > 0) {
+                        true
+                    } else {
+                        chain.proceed()
+                    }
+                }
+        }
+    }
+
+    /**
+     * A1：运动 Vlog（运动实时数据叠加录像）
+     *
+     * 除放行 Dagger 注入阶段的 provideSportCapture 外，还需解决两处真机实测阻断：
+     * 1. 蓝牙握手认证（WearAuthV2）直接读取 SharedPreferences 中持久化的旧能力位缓存，未包含 65536 时手环不显示入口；
+     * 2. 宿主 SportCaptureComponent.initAppLifeCycleTask 未限定主进程且在 IO 协程异步执行，导致 :device 等子进程启动时
+     *    误将多进程 MMKV 中的 isAppForeground 覆盖为 false，使 SportProjectionHandler 误判后台并拒绝拉起录像界面。
+     */
+    private fun installSportVlogHook(classLoader: ClassLoader, processName: String) {
+        runCatching {
+            val daggerFactory = Class.forName(
+                "com.xiaomi.fitness.sport_capture.manager.a",
+                false,
+                classLoader
+            )
+            deoptimize(daggerFactory.getDeclaredMethod("a"))
+        }
+
+        hookWithScope(
+            label = "A1:SportCaptureManagerModule.provideSportCapture",
+            hookId = "a1_provide_sport_capture",
+            featureKey = PrefsContract.KEY_SPORT_VLOG,
+            scopeDepth = xiaomiScopeDepth
+        ) {
+            val companionClass = Class.forName(
+                "com.xiaomi.fitness.sport_capture.manager.SportCaptureManagerModule\$Companion",
+                false,
+                classLoader
+            )
+            companionClass.getDeclaredMethod("provideSportCapture")
+        }
+
+        // 实时修正业务层汇总的整数能力位掩码，保证 MainActivity.onResume 触发 updateCapabilities 时立即向手环同步最新开关状态
+        hookSafely("A1:CapabilityManagerImpl.getCapabilitiesInt") {
+            runCatching {
+                val helperClass = Class.forName(
+                    "com.xiaomi.fitness.devicesettings.DeviceSettingHelperImpl",
+                    false,
+                    classLoader
+                )
+                deoptimize(helperClass.getDeclaredMethod("updateCapabilities"))
+            }
+            val implClass = Class.forName(
+                "com.mi.fitness.capability.CapabilityManagerImpl",
+                false,
+                classLoader
+            )
+            val method = implClass.getDeclaredMethod("getCapabilitiesInt")
+            hook(method)
+                .setId("a1_capability_manager_impl_int")
+                .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                .intercept { chain ->
+                    val raw = (chain.proceed() as? Int) ?: 0
+                    applyCapabilityBits(raw)
+                }
+        }
+
+        // 修正底层 BLE 认证握手直接读取的持久化能力位，消除历史配对缓存未含 65536 / 1048576 导致手环隐藏入口的问题
+        hookSafely("A1:WearCoreCapabilityManager.getAppCapabilities") {
+            runCatching {
+                val wearApiCallClass = Class.forName(
+                    "com.xiaomi.wearable.wear.api.WearApiCall",
+                    false,
+                    classLoader
+                )
+                deoptimize(wearApiCallClass.getDeclaredMethod("getAppCapability"))
+            }
+            val coreCapClass = Class.forName(
+                "com.xiaomi.wearable.core.CapabilityManager",
+                false,
+                classLoader
+            )
+            val method = coreCapClass.getDeclaredMethod("getAppCapabilities")
+            hook(method)
+                .setId("a1_wear_core_get_app_capabilities")
+                .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                .intercept { chain ->
+                    val raw = (chain.proceed() as? Int) ?: 0
+                    applyCapabilityBits(raw)
+                }
+        }
+
+        // 修复宿主多进程及异步协程竞态把 isAppForeground 误覆盖为 false 的缺陷
+        hookSafely("A1:SportCaptureForegroundStateFix") {
+            val prefClass = Class.forName(
+                "com.xiaomi.fitness.sport_capture.app_lifecycle.SportCapturePreference",
+                false,
+                classLoader
+            )
+            val prefInstance = prefClass.getDeclaredField("INSTANCE").get(null)
+            val setForegroundMethod = prefClass.getDeclaredMethod("setAppForeground", Boolean::class.javaPrimitiveType)
+            val isForegroundMethod = prefClass.getDeclaredMethod("isAppForeground")
+
+            runCatching {
+                val handlerClass = Class.forName(
+                    "com.xiaomi.fitness.sport_capture.SportProjectionHandler",
+                    false,
+                    classLoader
+                )
+                deoptimize(findMethodByNameAndArity(handlerClass, "handlePacket", 3))
+            }
+            runCatching {
+                val lifeUtilsClass = Class.forName(
+                    "com.xiaomi.fitness.sport_capture.utils.LifeCycleUtils",
+                    false,
+                    classLoader
+                )
+                deoptimize(lifeUtilsClass.getDeclaredMethod("isAppForeground"))
+            }
+
+            hook(setForegroundMethod)
+                .setId("a1_sport_capture_set_foreground")
+                .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                .intercept { chain ->
+                    if ((suppressInitForegroundResetDepth.get() ?: 0) > 0) {
+                        return@intercept null
+                    }
+                    chain.proceed()
+                }
+
+            hook(isForegroundMethod)
+                .setId("a1_sport_capture_is_foreground")
+                .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                .intercept { chain ->
+                    val recorded = (chain.proceed() as? Boolean) ?: false
+                    if (recorded || !isFeatureEnabled(PrefsContract.KEY_SPORT_VLOG)) {
+                        recorded
+                    } else {
+                        // 当 MMKV 记录值因生命周期计数偏差为 false 时，兜底核验系统级进程前台状态，避免误拒手环拍摄请求
+                        isHostAppInForeground(classLoader)
+                    }
+                }
+
+            val initLambdaClass = Class.forName(
+                "com.xiaomi.fitness.sport_capture.SportCaptureComponent\$initAppLifeCycleTask\$1",
+                false,
+                classLoader
+            )
+            val invokeSuspendMethod = initLambdaClass.getDeclaredMethod("invokeSuspend", Any::class.java)
+            deoptimize(invokeSuspendMethod)
+            hook(invokeSuspendMethod)
+                .setId("a1_sport_capture_init_lifecycle_task")
+                .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                .intercept { chain ->
+                    if (!isFeatureEnabled(PrefsContract.KEY_SPORT_VLOG)) {
+                        return@intercept chain.proceed()
+                    }
+                    // 拦截初始化协程内的无条件 setAppForeground(false)，防止 :device 子进程晚启动时冲掉主进程的前台标记
+                    enterScope(suppressInitForegroundResetDepth)
+                    val result = try {
+                        chain.proceed()
+                    } finally {
+                        exitScope(suppressInitForegroundResetDepth)
+                    }
+                    if (processName == PrefsContract.TARGET_PACKAGE) {
+                        runCatching {
+                            setForegroundMethod.invoke(prefInstance, isHostAppInForeground(classLoader))
+                        }
+                    }
+                    result
+                }
+        }
+    }
+
+    /**
+     * A2：来电提醒「陌生来电不提醒」开关显隐与蓝牙来电过滤
+     */
+    private fun installStrangeCallFilterHooks(classLoader: ClassLoader) {
+        hookWithScope(
+            label = "A2:BaseCallNotifyFragment.onViewCreated",
+            hookId = "a2_call_notify_fragment_view_created",
+            featureKey = PrefsContract.KEY_STRANGE_CALL_FILTER,
+            scopeDepth = xiaomiScopeDepth
+        ) {
+            val fragmentClass = Class.forName(
+                "com.xiaomi.fitness.notify.callnotify.BaseCallNotifyFragment",
+                false,
+                classLoader
+            )
+            fragmentClass.getDeclaredMethod("onViewCreated", View::class.java, Bundle::class.java)
+        }
+
+        hookWithScope(
+            label = "A2:BleNotifyModel.alertCall",
+            hookId = "a2_ble_notify_alert_call",
+            featureKey = PrefsContract.KEY_STRANGE_CALL_FILTER,
+            scopeDepth = xiaomiScopeDepth
+        ) {
+            val bleNotifyClass = Class.forName(
+                "com.xiaomi.fitness.notify.BleNotifyModel",
+                false,
+                classLoader
+            )
+            findMethodByNameAndArity(bleNotifyClass, "alertCall", 3)
+        }
+    }
+
+    /**
+     * A3：全品牌同步手机日历 / 日程
+     * 仅令 isCalendarSyncAndroidVersion() 返回 true，不篡改 RomUtils.isXiaomi()，
+     * 从而确保 CalendarUtils 继续使用标准 Android CalendarContract 而非小米私有扩展列。
+     */
+    private fun installCalendarSyncHook(classLoader: ClassLoader) {
+        hookSafely("A3:DeviceSettingsSyncHelperImpl.isCalendarSyncAndroidVersion") {
+            val helperClass = Class.forName(
+                "com.xiaomi.fitness.devicesettings.di.DeviceSettingsSyncHelperImpl",
+                false,
+                classLoader
+            )
+            val method = helperClass.getDeclaredMethod("isCalendarSyncAndroidVersion")
+            hook(method)
+                .setId("a3_calendar_sync_android_version")
+                .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                .intercept { chain ->
+                    if (isFeatureEnabled(PrefsContract.KEY_CALENDAR_SYNC)) {
+                        true
+                    } else {
+                        chain.proceed()
+                    }
+                }
+        }
+    }
+
+    /**
+     * A4：手环充满电手机端通知提醒
+     * 第三个参数 packet 为混淆类（如 vxu），按方法名 handlePacket 与参数个数 3 匹配以增强跨版本兼容性。
+     */
+    private fun installBatteryFullNotifyHook(classLoader: ClassLoader) {
+        hookWithScope(
+            label = "A4:DeviceSettingsComponent.batteryDataHandler.handlePacket",
+            hookId = "a4_battery_full_handle_packet",
+            featureKey = PrefsContract.KEY_BATTERY_FULL_NOTIFY,
+            scopeDepth = xiaomiScopeDepth
+        ) {
+            val handlerClass = Class.forName(
+                "com.xiaomi.fitness.devicesettings.DeviceSettingsComponent\$batteryDataHandler\$1",
+                false,
+                classLoader
+            )
+            findMethodByNameAndArity(handlerClass, "handlePacket", 3)
+        }
+    }
+
+    /**
+     * A5：睡眠鼾声/梦话监测与波形分析
+     * 覆盖支持判定、:device 进程后台初始化、MIUI 自启动/省电精灵权限死锁放行、RN 波形提取与录音权限横幅。
+     */
+    private fun installSleepSnoreHooks(classLoader: ClassLoader) {
+        hookSafely("A5:SleepTracerImpl.isSupport") {
+            val tracerClass = Class.forName(
+                "com.xiaomi.fitness.sleep.trace.SleepTracerImpl",
+                false,
+                classLoader
+            )
+            // 防止 ART 将短小的 isSupport() 内联进同类的 isEnable() / isDeepLightSleepDetectionEnable() 或 ViewModel 中
+            runCatching { deoptimize(tracerClass.getDeclaredMethod("isEnable")) }
+            runCatching { deoptimize(tracerClass.getDeclaredMethod("isDeepLightSleepDetectionEnable")) }
+            runCatching {
+                val loadConfigLambda = Class.forName(
+                    "com.xiaomi.fitness.health.sleep.ui.setting.SleepSettingViewModel\$loadSleepSettingConfig\$1",
+                    false,
+                    classLoader
+                )
+                deoptimize(loadConfigLambda.getDeclaredMethod("invokeSuspend", Any::class.java))
+            }
+
+            val isSupportMethod = tracerClass.getDeclaredMethod("isSupport")
+            hook(isSupportMethod)
+                .setId("a5_sleep_tracer_is_support")
+                .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                .intercept { chain ->
+                    if (isFeatureEnabled(PrefsContract.KEY_SLEEP_SNORE)) {
+                        true
+                    } else {
+                        chain.proceed()
+                    }
+                }
+        }
+
+        // v3.62.0 睡眠设置页由 React Native 渲染，JS 侧依赖 CommonBridgeModule.getConstants() 中的 IsMiui / isXiaomi 展示鼾声监测入口
+        hookSafely("A5:CommonBridgeModule.getConstants") {
+            val bridgeClass = Class.forName(
+                "com.xiaomi.wearable.yrn.modules.CommonBridgeModule",
+                false,
+                classLoader
+            )
+            val getConstantsMethod = bridgeClass.getDeclaredMethod("getConstants")
+            hook(getConstantsMethod)
+                .setId("a5_yrn_common_bridge_constants")
+                .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                .intercept { chain ->
+                    val result = chain.proceed()
+                    if (isFeatureEnabled(PrefsContract.KEY_SLEEP_SNORE) && result is MutableMap<*, *>) {
+                        @Suppress("UNCHECKED_CAST")
+                        val map = result as MutableMap<String, Any?>
+                        map["IsMiui"] = true
+                        map["isXiaomi"] = true
+                    }
+                    result
+                }
+        }
+
+        hookWithScope(
+            label = "A5:MiuiFunctionComponent.initMiuiFun",
+            hookId = "a5_miui_func_init_sleep_trace",
+            featureKey = PrefsContract.KEY_SLEEP_SNORE,
+            scopeDepth = miuiFuncScopeDepth
+        ) {
+            val componentClass = Class.forName(
+                "com.xiaomi.fitness.MiuiFunctionComponent",
+                false,
+                classLoader
+            )
+            componentClass.getDeclaredMethod("initMiuiFun", Application::class.java)
+        }
+
+        // 非小米手机不存在 MIUI AppOps 自启动项（10008），原逻辑恒返回 false 会导致鼾声监测引导页按钮永久置灰
+        hookSafely("A5:SleepAutoStartBypass") {
+            runCatching {
+                val vmClass = Class.forName(
+                    "com.xiaomi.fitness.health.sleep.ui.setting.SleepSettingViewModel",
+                    false,
+                    classLoader
+                )
+                deoptimize(vmClass.getDeclaredMethod("updateAllPermissionStatus", Context::class.java))
+            }
+            runCatching {
+                val sleepPermUtilClass = Class.forName(
+                    "com.xiaomi.fitness.health.sleep.ui.setting.util.SleepPermissionSettingUtil",
+                    false,
+                    classLoader
+                )
+                deoptimize(sleepPermUtilClass.getDeclaredMethod("getAutoStartEnabled"))
+            }
+            runCatching {
+                val rnAutoStartLambda = Class.forName(
+                    "com.xiaomi.wearable.yrn.components.sleep.YRNSleepSnoreModule\$getAutoStartEnabled\$1",
+                    false,
+                    classLoader
+                )
+                deoptimize(rnAutoStartLambda.getDeclaredMethod("invokeSuspend", Any::class.java))
+            }
+
+            val autoStarterClass = Class.forName(
+                "com.xiaomi.fitness.auto.start.AutoStarterImpl",
+                false,
+                classLoader
+            )
+            val canAutoStartMethod = autoStarterClass.getDeclaredMethod("canAutoStart", Context::class.java)
+            hook(canAutoStartMethod)
+                .setId("a5_auto_starter_can_auto_start")
+                .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                .intercept { chain ->
+                    val granted = (chain.proceed() as? Boolean) ?: false
+                    if (granted || !isFeatureEnabled(PrefsContract.KEY_SLEEP_SNORE)) {
+                        granted
+                    } else {
+                        true
+                    }
+                }
+        }
+
+        // 非小米手机不存在 content://com.miui.powerkeeper.configure，原查询返回 -1（LEVEL_INVALID）会阻断开启流程；
+        // 仅当原结果为 -1 时修正为 0（LEVEL_NO_RESTRICT），不影响真实 MIUI 系统上的省电级别判断
+        installPowerKeeperFallbackHook(
+            classLoader = classLoader,
+            className = "com.xiaomi.fitness.health.BackgroundRestrictionUtil",
+            hookId = "a5_health_bg_restriction_level"
+        )
+        installPowerKeeperFallbackHook(
+            classLoader = classLoader,
+            className = "com.xiaomi.fitness.sleep.trace.util.BackgroundRestrictionUtil",
+            hookId = "a5_trace_bg_restriction_level"
+        )
+
+        hookWithScope(
+            label = "A5:YRNSleepSnoreModule.getWaveform",
+            hookId = "a5_yrn_sleep_snore_get_waveform",
+            featureKey = PrefsContract.KEY_SLEEP_SNORE,
+            scopeDepth = xiaomiScopeDepth
+        ) {
+            val yrnSnoreClass = Class.forName(
+                "com.xiaomi.wearable.yrn.components.sleep.YRNSleepSnoreModule",
+                false,
+                classLoader
+            )
+            findMethodByNameAndArity(yrnSnoreClass, "getWaveform", 3)
+        }
+
+        hookWithScope(
+            label = "A5:SleepDayItemFragment.upDateSleepAudioInstruction",
+            hookId = "a5_sleep_day_audio_instruction",
+            featureKey = PrefsContract.KEY_SLEEP_SNORE,
+            scopeDepth = xiaomiScopeDepth
+        ) {
+            val sleepDayClass = Class.forName(
+                "com.xiaomi.fitness.health.sleep.ui.SleepDayItemFragment",
+                false,
+                classLoader
+            )
+            sleepDayClass.getDeclaredMethod("upDateSleepAudioInstruction")
+        }
+    }
+
+    private fun installPowerKeeperFallbackHook(
+        classLoader: ClassLoader,
+        className: String,
+        hookId: String
+    ) {
+        hookSafely("A5:$className.queryRestrictionLevel") {
+            val utilClass = Class.forName(className, false, classLoader)
+            runCatching {
+                deoptimize(utilClass.getDeclaredMethod("isNoRestrictedLevel", Context::class.java, String::class.java))
+            }
+            runCatching {
+                val rnQueryLambda = Class.forName(
+                    "com.xiaomi.wearable.yrn.components.sleep.YRNSleepSnoreModule\$queryRestrictionLevel\$1",
+                    false,
+                    classLoader
+                )
+                deoptimize(rnQueryLambda.getDeclaredMethod("invokeSuspend", Any::class.java))
+            }
+            val queryMethod = utilClass.getDeclaredMethod(
+                "queryRestrictionLevel",
+                Context::class.java,
+                String::class.java
+            )
+            hook(queryMethod)
+                .setId(hookId)
+                .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                .intercept { chain ->
+                    val level = (chain.proceed() as? Int) ?: LEVEL_INVALID
+                    if (level == LEVEL_INVALID && isFeatureEnabled(PrefsContract.KEY_SLEEP_SNORE)) {
+                        LEVEL_NO_RESTRICT
+                    } else {
+                        level
+                    }
+                }
+        }
+    }
+
+    /**
+     * B2：勿扰模式双向同步（实验性）
+     *
+     * 宿主新版规则级勿扰同步（ZenModeSyncHelper，能力位 1048576）原本通过反射 HyperOS 私有类
+     * android.app.ExtraNotificationManager 与私有广播 miui.intent.action.ZEN_RULE_CHANGED 实现。
+     * 此处用标准 Android NotificationManager + ACTION_INTERRUPTION_FILTER_CHANGED / Settings.Global("zen_mode")
+     * 对齐其蓝牙协议（manual_zen_rule），从而在非小米手机上重建手机 <-> 手环双向实时同步。
+     */
+    private fun installZenModeSyncHooks(classLoader: ClassLoader) {
+        val helperClass = runCatching {
+            Class.forName(
+                "com.xiaomi.fitness.devicesettings.common.zenmode.ZenModeSyncHelper",
+                false,
+                classLoader
+            )
+        }.getOrElse { t ->
+            log(Log.WARN, TAG, "未找到 ZenModeSyncHelper，跳过 B2 挂载", t)
+            return
+        }
+
+        // 1. 放行 ROM 支持检测，使 ZenRuleSyncModule 上报 1048576 且 FeatureItemModule 展示「勿扰模式」设置入口
+        hookSafely("B2:ZenModeSyncHelper.isSupportZenSyncRom") {
+            runCatching {
+                val moduleClass = Class.forName(
+                    "com.xiaomi.fitness.devicesettings.di.ZenRuleSyncModule",
+                    false,
+                    classLoader
+                )
+                deoptimize(moduleClass.getDeclaredMethod("provideZenRuleModule"))
+            }
+            runCatching {
+                deoptimize(helperClass.getDeclaredMethod("isSupportZenRuleSync", Context::class.java))
+            }
+            runCatching {
+                val componentClass = Class.forName(
+                    "com.xiaomi.fitness.devicesettings.DeviceSettingsComponent",
+                    false,
+                    classLoader
+                )
+                deoptimize(componentClass.getDeclaredMethod("initDeviceDataHandler"))
+            }
+            val method = helperClass.getDeclaredMethod("isSupportZenSyncRom", Context::class.java)
+            hook(method)
+                .setId("b2_is_support_zen_sync_rom")
+                .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                .intercept { chain ->
+                    if (isFeatureEnabled(PrefsContract.KEY_ZEN_MODE_SYNC)) {
+                        true
+                    } else {
+                        chain.proceed()
+                    }
+                }
+        }
+
+        // 2. 在宿主注册 MIUI 勿扰广播时，同时挂载标准 Android 勿扰广播与 Settings.Global("zen_mode") 监听
+        hookSafely("B2:ZenModeSyncHelper.registerZenModeListener") {
+            val method = helperClass.getDeclaredMethod("registerZenModeListener")
+            hook(method)
+                .setId("b2_register_zen_mode_listener")
+                .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                .intercept { chain ->
+                    val result = chain.proceed()
+                    if (isFeatureEnabled(PrefsContract.KEY_ZEN_MODE_SYNC)) {
+                        registerStandardZenModeBridge(classLoader, helperClass)
+                    }
+                    result
+                }
+        }
+
+        // 3. 手机 -> 手环：用标准 NotificationManager.getCurrentInterruptionFilter() 替代 ExtraNotificationManager.isManualRuleActive()
+        hookSafely("B2:ZenModeSyncHelper.isManualRuleActiveWithReflection") {
+            runCatching {
+                deoptimize(helperClass.getDeclaredMethod("setZenRule", Context::class.java))
+            }
+            val method = helperClass.getDeclaredMethod("isManualRuleActiveWithReflection")
+            hook(method)
+                .setId("b2_is_manual_rule_active")
+                .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                .intercept { chain ->
+                    if (!isFeatureEnabled(PrefsContract.KEY_ZEN_MODE_SYNC)) {
+                        return@intercept chain.proceed()
+                    }
+                    val app = resolveHostApplication(classLoader) ?: return@intercept false
+                    val active = isPhoneDndActive(app)
+                    lastKnownPhoneDndState = active
+                    active
+                }
+        }
+
+        // 4. 手机 -> 手环：屏蔽 ExtraNotificationManager.getMiuiAutomaticZenRules() 反射异常，返回可变空列表供宿主追加 manual_zen_rule
+        hookSafely("B2:ZenModeSyncHelper.getMiuiZenRules") {
+            val method = helperClass.getDeclaredMethod("getMiuiZenRules", Context::class.java)
+            hook(method)
+                .setId("b2_get_miui_zen_rules")
+                .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                .intercept { chain ->
+                    if (isFeatureEnabled(PrefsContract.KEY_ZEN_MODE_SYNC)) {
+                        ArrayList<Any>()
+                    } else {
+                        chain.proceed()
+                    }
+                }
+        }
+
+        // 5. 手机 -> 手环：非小米系统缺少 Settings.Secure("manual_zen_mode_last_update_time")，补全有效秒级时间戳避免手环丢弃
+        hookSafely("B2:ZenModeSyncHelper.syncZenRule") {
+            val method = findMethodByNameAndArity(helperClass, "syncZenRule", 1)
+            hook(method)
+                .setId("b2_sync_zen_rule_timestamp")
+                .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                .intercept { chain ->
+                    if (isFeatureEnabled(PrefsContract.KEY_ZEN_MODE_SYNC)) {
+                        val rules = chain.args.firstOrNull() as? List<*>
+                        if (rules != null) {
+                            patchManualRuleTimestamp(rules)
+                        }
+                    }
+                    chain.proceed()
+                }
+        }
+
+        // 6. 标记蓝牙重连/开启开关时的初始化拉取（getDeviceZenRules），以便区分“初始化拉取”与“手环端主动切换”
+        hookSafely("B2:ZenModeSyncHelper.getDeviceZenRules.onSuccess") {
+            val onSuccessClass = Class.forName(
+                "com.xiaomi.fitness.devicesettings.common.zenmode.ZenModeSyncHelper\$getDeviceZenRules\$1\$onSuccess\$1",
+                false,
+                classLoader
+            )
+            val method = onSuccessClass.getDeclaredMethod("invokeSuspend", Any::class.java)
+            deoptimize(method)
+            hook(method)
+                .setId("b2_get_device_zen_rules_scope")
+                .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                .intercept { chain ->
+                    enterScope(inGetDeviceZenRulesDepth)
+                    try {
+                        chain.proceed()
+                    } finally {
+                        exitScope(inGetDeviceZenRulesDepth)
+                    }
+                }
+        }
+
+        // 7. 手环 -> 手机：解析手环上报的规则包（efs.a），调用标准 NotificationManager.setInterruptionFilter() 同步手机勿扰状态
+        hookSafely("B2:ZenModeSyncHelper.handleDeviceZenRule") {
+            val method = findMethodByNameAndArity(helperClass, "handleDeviceZenRule", 2)
+            hook(method)
+                .setId("b2_handle_device_zen_rule")
+                .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                .intercept { chain ->
+                    if (!isFeatureEnabled(PrefsContract.KEY_ZEN_MODE_SYNC)) {
+                        return@intercept chain.proceed()
+                    }
+                    val context = (chain.args.getOrNull(0) as? Context) ?: resolveHostApplication(classLoader)
+                    val ruleListPacket = chain.args.getOrNull(1)
+                    if (context != null && ruleListPacket != null) {
+                        applyBandZenRulesToPhone(context, ruleListPacket)
+                    }
+                    null
+                }
+        }
+
+        // 8. 关闭「与手机同步」时拦截原方法对 ExtraNotificationManager.updateZenRules 的反射，且不强制关闭用户手机原有勿扰
+        hookSafely("B2:ZenModeSyncHelper.removeDeviceZenRule") {
+            val method = helperClass.getDeclaredMethod("removeDeviceZenRule", Context::class.java)
+            hook(method)
+                .setId("b2_remove_device_zen_rule")
+                .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                .intercept { chain ->
+                    if (isFeatureEnabled(PrefsContract.KEY_ZEN_MODE_SYNC)) {
+                        null
+                    } else {
+                        chain.proceed()
+                    }
+                }
+        }
+    }
+
+    private fun registerStandardZenModeBridge(classLoader: ClassLoader, helperClass: Class<*>) {
+        if (!zenListenerRegistered.compareAndSet(false, true)) {
+            return
+        }
+        val app = resolveHostApplication(classLoader)
+        if (app == null) {
+            zenListenerRegistered.set(false)
+            return
+        }
+
+        val executor = Executors.newSingleThreadExecutor { runnable ->
+            Thread(runnable, "UnlockMiFitness-ZenSync").apply { isDaemon = true }
+        }
+        zenSyncExecutor = executor
+        zenRegisteredAppRef = WeakReference(app)
+        lastKnownPhoneDndState = isPhoneDndActive(app)
+
+        val onPhoneZenChanged = { source: String ->
+            executor.execute {
+                handlePhoneDndChanged(app, helperClass, source)
+            }
+        }
+
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(context: Context?, intent: Intent?) {
+                if (intent?.action == NotificationManager.ACTION_INTERRUPTION_FILTER_CHANGED) {
+                    onPhoneZenChanged("broadcast")
+                }
+            }
+        }
+        zenBroadcastReceiver = receiver
+        val filter = IntentFilter(NotificationManager.ACTION_INTERRUPTION_FILTER_CHANGED)
+        runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                app.registerReceiver(receiver, filter, Context.RECEIVER_EXPORTED)
+            } else {
+                @Suppress("UnspecifiedRegisterReceiverFlag")
+                app.registerReceiver(receiver, filter)
+            }
+        }.onFailure { t ->
+            log(Log.WARN, TAG, "B2 注册系统勿扰广播失败", t)
+        }
+
+        val observer = object : ContentObserver(Handler(Looper.getMainLooper())) {
+            override fun onChange(selfChange: Boolean) {
+                super.onChange(selfChange)
+                onPhoneZenChanged("observer")
+            }
+        }
+        zenContentObserver = observer
+        runCatching {
+            app.contentResolver.registerContentObserver(
+                Settings.Global.getUriFor("zen_mode"),
+                false,
+                observer
+            )
+        }.onFailure { t ->
+            log(Log.WARN, TAG, "B2 注册 zen_mode ContentObserver 失败", t)
+        }
+
+        log(Log.INFO, TAG, "B2 标准 Android 勿扰双向同步监听已启动")
+    }
+
+    private fun unregisterZenModeBridge() {
+        val app = zenRegisteredAppRef?.get()
+        zenBroadcastReceiver?.let { receiver ->
+            runCatching { app?.unregisterReceiver(receiver) }
+        }
+        zenContentObserver?.let { observer ->
+            runCatching { app?.contentResolver?.unregisterContentObserver(observer) }
+        }
+        zenSyncExecutor?.shutdownNow()
+        zenBroadcastReceiver = null
+        zenContentObserver = null
+        zenSyncExecutor = null
+        zenRegisteredAppRef = null
+        zenListenerRegistered.set(false)
+    }
+
+    private fun handlePhoneDndChanged(app: Application, helperClass: Class<*>, source: String) {
+        if (!isFeatureEnabled(PrefsContract.KEY_ZEN_MODE_SYNC)) {
+            return
+        }
+        val currentDnd = isPhoneDndActive(app)
+        val nowMs = SystemClock.elapsedRealtime()
+
+        // 刚由手环触发的手机勿扰切换会立刻引发系统广播，命中回环窗口时仅同步本地状态不再回发手环
+        if (nowMs <= suppressPhoneToBandUntilMs && suppressedExpectedDndState == currentDnd) {
+            lastKnownPhoneDndState = currentDnd
+            return
+        }
+
+        // BroadcastReceiver 与 ContentObserver 会先后触发，状态未变时直接去重
+        if (lastKnownPhoneDndState == currentDnd) {
+            return
+        }
+
+        lastKnownPhoneDndState = currentDnd
+        lastPhoneDndUpdateSec = (System.currentTimeMillis() / 1000L).toInt()
+
+        runCatching {
+            val helperInstance = helperClass.getDeclaredField("INSTANCE").get(null)
+            val isSupportZenMode = helperClass.getDeclaredMethod("isSupportZenMode", Context::class.java)
+            val enabled = (isSupportZenMode.invoke(helperInstance, app) as? Boolean) ?: false
+            if (!enabled) {
+                return
+            }
+            val setZenRule = helperClass.getDeclaredMethod("setZenRule", Context::class.java).apply {
+                isAccessible = true
+            }
+            log(Log.INFO, TAG, "B2 检测到手机勿扰变化($source) -> $currentDnd，正在同步至手环")
+            setZenRule.invoke(helperInstance, app)
+        }.onFailure { t ->
+            log(Log.WARN, TAG, "B2 手机勿扰同步至手环失败", t)
+        }
+    }
+
+    private fun applyBandZenRulesToPhone(context: Context, ruleListPacket: Any) {
+        val rulesArray = runCatching {
+            val arrayField = ruleListPacket.javaClass.getDeclaredField("c").apply { isAccessible = true }
+            arrayField.get(ruleListPacket) as? Array<*>
+        }.getOrNull() ?: return
+
+        if (rulesArray.isEmpty()) {
+            return
+        }
+
+        var hasAnyRule = false
+        var manualActive = false
+        var manualTimestamp = 0
+        var anyScheduledActive = false
+
+        for (rule in rulesArray) {
+            if (rule == null) continue
+            val isManual = readBooleanField(rule, "c") ?: false
+            // JADX 反编译会将名为 e 的字段重命名为 f9955e，真实 DEX 字段名优先按 "e" 查找
+            val state = readIntField(rule, "e", "f9955e") ?: 0
+            val lastTime = readIntField(rule, "g") ?: 0
+            hasAnyRule = true
+            if (isManual) {
+                manualActive = (state == 1)
+                manualTimestamp = lastTime
+            } else if (state == 1) {
+                anyScheduledActive = true
+            }
+        }
+
+        if (!hasAnyRule) {
+            return
+        }
+
+        val targetDnd = manualActive || anyScheduledActive
+        val isInitialPull = (inGetDeviceZenRulesDepth.get() ?: 0) > 0
+        if (isInitialPull) {
+            // 蓝牙重连或刚开启「与手机同步」时以手机当前状态优先（随后宿主会紧接着调用 setZenRule 下发手机状态），
+            // 仅当手环侧记录了更新的操作时间戳时才反向覆盖手机
+            val phoneTs = lastPhoneDndUpdateSec
+            if (phoneTs == 0 || manualTimestamp <= phoneTs) {
+                log(Log.INFO, TAG, "B2 初始化拉取手环勿扰($targetDnd, ts=$manualTimestamp)，保持手机状态优先")
+                return
+            }
+        }
+
+        val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
+        if (!nm.isNotificationPolicyAccessGranted) {
+            log(Log.WARN, TAG, "B2 未授予小米运动健康「勿扰权限」，无法同步手环勿扰至手机")
+            return
+        }
+
+        val currentPhoneDnd = isPhoneDndActive(context)
+        if (currentPhoneDnd == targetDnd) {
+            lastKnownPhoneDndState = targetDnd
+            if (manualTimestamp > lastPhoneDndUpdateSec) {
+                lastPhoneDndUpdateSec = manualTimestamp
+            }
+            return
+        }
+
+        suppressedExpectedDndState = targetDnd
+        suppressPhoneToBandUntilMs = SystemClock.elapsedRealtime() + ZEN_LOOP_SUPPRESS_MS
+        lastKnownPhoneDndState = targetDnd
+        val nowSec = (System.currentTimeMillis() / 1000L).toInt()
+        lastPhoneDndUpdateSec = maxOf(manualTimestamp, nowSec)
+
+        val targetFilter = if (targetDnd) {
+            NotificationManager.INTERRUPTION_FILTER_PRIORITY
+        } else {
+            NotificationManager.INTERRUPTION_FILTER_ALL
+        }
+        runCatching {
+            log(Log.INFO, TAG, "B2 收到手环勿扰状态 -> $targetDnd，正在更新手机勿扰(filter=$targetFilter)")
+            nm.setInterruptionFilter(targetFilter)
+        }.onFailure { t ->
+            log(Log.WARN, TAG, "B2 更新手机系统勿扰失败", t)
+        }
+    }
+
+    private fun patchManualRuleTimestamp(rules: List<*>) {
+        val ts = lastPhoneDndUpdateSec.takeIf { it > 0 } ?: (System.currentTimeMillis() / 1000L).toInt()
+        for (rule in rules) {
+            if (rule == null) continue
+            val isManual = readBooleanField(rule, "c") ?: false
+            if (!isManual) continue
+            val currentTs = readIntField(rule, "g") ?: 0
+            if (currentTs == 0) {
+                runCatching {
+                    val gField = rule.javaClass.getDeclaredField("g").apply { isAccessible = true }
+                    gField.setInt(rule, ts)
+                }
+            }
+        }
+    }
+
+    private fun isPhoneDndActive(context: Context): Boolean {
+        val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return false
+        val filter = nm.currentInterruptionFilter
+        return filter != NotificationManager.INTERRUPTION_FILTER_ALL &&
+            filter != NotificationManager.INTERRUPTION_FILTER_UNKNOWN
+    }
+
+    private fun resolveHostApplication(classLoader: ClassLoader): Application? {
+        return runCatching {
+            val appExtClass = Class.forName(
+                "com.xiaomi.fitness.common.extensions.ApplicationExtKt",
+                false,
+                classLoader
+            )
+            appExtClass.getDeclaredMethod("getApplication").invoke(null) as? Application
+        }.getOrNull()
+    }
+
+    private fun readBooleanField(target: Any, fieldName: String): Boolean? {
+        return runCatching {
+            val field: Field = target.javaClass.getDeclaredField(fieldName).apply { isAccessible = true }
+            field.getBoolean(target)
+        }.getOrNull()
+    }
+
+    private fun readIntField(target: Any, vararg fieldNames: String): Int? {
+        for (name in fieldNames) {
+            val value = runCatching {
+                val field: Field = target.javaClass.getDeclaredField(name).apply { isAccessible = true }
+                field.getInt(target)
+            }.getOrNull()
+            if (value != null) {
+                return value
+            }
+        }
+        return null
+    }
+
+    private fun applyCapabilityBits(rawBits: Int): Int {
+        var bits = if (isFeatureEnabled(PrefsContract.KEY_SPORT_VLOG)) {
+            rawBits or SPORT_CAPTURE_CAPABILITY_BIT
+        } else {
+            rawBits and SPORT_CAPTURE_CAPABILITY_BIT.inv()
+        }
+        bits = if (isFeatureEnabled(PrefsContract.KEY_ZEN_MODE_SYNC)) {
+            bits or ZEN_RULE_SYNC_CAPABILITY_BIT
+        } else {
+            bits and ZEN_RULE_SYNC_CAPABILITY_BIT.inv()
+        }
+        return bits
+    }
+
+    private fun isHostAppInForeground(classLoader: ClassLoader): Boolean {
+        val osForeground = runCatching {
+            val appExtClass = Class.forName(
+                "com.xiaomi.fitness.common.extensions.ApplicationExtKt",
+                false,
+                classLoader
+            )
+            val app = appExtClass.getDeclaredMethod("getApplication").invoke(null) as? Application
+            val am = app?.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
+            val myUid = Process.myUid()
+            am?.runningAppProcesses?.any { proc ->
+                proc.uid == myUid &&
+                    proc.importance == ActivityManager.RunningAppProcessInfo.IMPORTANCE_FOREGROUND
+            } ?: false
+        }.getOrDefault(false)
+        if (osForeground) {
+            return true
+        }
+        return runCatching {
+            val appManagerClass = Class.forName(
+                "com.xiaomi.fitness.common.app.AppManager",
+                false,
+                classLoader
+            )
+            val companion = appManagerClass.getDeclaredField("INSTANCE").get(null)
+            val manager = companion.javaClass.getDeclaredMethod("getInstance").invoke(companion)
+            (appManagerClass.getDeclaredMethod("isAppForeground").invoke(manager) as? Boolean) ?: false
+        }.getOrDefault(false)
+    }
+
+    private fun hookWithScope(
+        label: String,
+        hookId: String,
+        featureKey: String,
+        scopeDepth: ThreadLocal<Int>,
+        methodProvider: () -> Method
+    ) {
+        hookSafely(label) {
+            val targetMethod = methodProvider()
+            // 强制取消目标方法内联优化，确保其内部调用的 RomUtils.isXiaomi / AppUtil.supportMiuiFunction 必走钩子链
+            deoptimize(targetMethod)
+            hook(targetMethod)
+                .setId(hookId)
+                .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                .intercept { chain ->
+                    if (!isFeatureEnabled(featureKey)) {
+                        return@intercept chain.proceed()
+                    }
+                    enterScope(scopeDepth)
+                    try {
+                        chain.proceed()
+                    } finally {
+                        exitScope(scopeDepth)
+                    }
+                }
+        }
+    }
+
+    private fun enterScope(scopeDepth: ThreadLocal<Int>) {
+        scopeDepth.set((scopeDepth.get() ?: 0) + 1)
+    }
+
+    private fun exitScope(scopeDepth: ThreadLocal<Int>) {
+        val next = (scopeDepth.get() ?: 0) - 1
+        if (next <= 0) {
+            scopeDepth.remove()
+        } else {
+            scopeDepth.set(next)
+        }
+    }
+
+    private fun isFeatureEnabled(featureKey: String, defaultValue: Boolean = true): Boolean {
+        val prefs = obtainRemotePreferences() ?: return defaultValue
+        return try {
+            val masterEnabled = prefs.getBoolean(PrefsContract.KEY_MASTER_ENABLE, true)
+            masterEnabled && prefs.getBoolean(featureKey, defaultValue)
+        } catch (t: Throwable) {
+            log(Log.WARN, TAG, "读取远程配置 $featureKey 异常，已回退默认状态($defaultValue)", t)
+            defaultValue
+        }
+    }
+
+    private fun obtainRemotePreferences(): SharedPreferences? {
+        cachedRemotePrefs?.let { return it }
+        if ((frameworkProperties and XposedInterface.PROP_CAP_REMOTE) == 0L) {
+            return null
+        }
+        return try {
+            getRemotePreferences(PrefsContract.PREFS_GROUP).also {
+                cachedRemotePrefs = it
+            }
+        } catch (t: Throwable) {
+            log(Log.WARN, TAG, "当前框架不支持 RemotePreferences，将默认开启全部解锁项", t)
+            null
+        }
+    }
+
+    private fun findMethodByNameAndArity(clazz: Class<*>, methodName: String, arity: Int): Method {
+        return clazz.declaredMethods.firstOrNull {
+            it.name == methodName && it.parameterCount == arity
+        } ?: throw NoSuchMethodException("${clazz.name}#$methodName(arity=$arity)")
+    }
+
+    private inline fun hookSafely(label: String, block: () -> Unit) {
+        try {
+            block()
+        } catch (t: Throwable) {
+            log(Log.WARN, TAG, "挂载 [$label] 失败，已跳过以避免影响宿主运行", t)
+        }
+    }
+
+    companion object {
+        private const val TAG = "UnlockMiFitness"
+        private const val SPORT_CAPTURE_CAPABILITY_BIT = 65536
+        private const val ZEN_RULE_SYNC_CAPABILITY_BIT = 1048576
+        private const val ZEN_LOOP_SUPPRESS_MS = 2000L
+        private const val LEVEL_INVALID = -1
+        private const val LEVEL_NO_RESTRICT = 0
+    }
+}

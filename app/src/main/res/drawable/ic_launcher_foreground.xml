@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- 手环表带与圆角表体轮廓 -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M44,22h20c2.2,0 4,1.8 4,4v6H40v-6c0,-2.2 1.8,-4 4,-4zM40,76h28v6c0,2.2 -1.8,4 -4,4H44c-2.2,0 -4,-1.8 -4,-4v-6z" />
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M42,30h24c5.5,0 10,4.5 10,10v28c0,5.5 -4.5,10 -10,10H42c-5.5,0 -10,-4.5 -10,-10V40c0,-5.5 4.5,-10 10,-10z" />
+    <!-- 中心解锁对勾符号 -->
+    <path
+        android:fillColor="#FF6700"
+        android:pathData="M49.5,61.2L41.8,53.5l3.2,-3.2l4.5,4.5l13.5,-13.5l3.2,3.2z" />
+</vector>
