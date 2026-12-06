@@ -1192,28 +1192,13 @@ private fun FeatureDetailBottomSheet(
                 color = colors.onSurface
             )
 
-            Spacer(modifier = Modifier.height(14.dp))
+            Spacer(modifier = Modifier.height(16.dp))
 
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(12.dp))
-                    .background(colors.secondaryContainer.copy(alpha = 0.65f))
-                    .padding(14.dp)
-            ) {
-                Text(
-                    text = "实现与技术细节",
-                    style = MiuixTheme.textStyles.footnote1,
-                    fontWeight = FontWeight.SemiBold,
-                    color = colors.onSurfaceVariantSummary
-                )
-                Spacer(modifier = Modifier.height(6.dp))
-                Text(
-                    text = current.technicalDetails,
-                    style = MiuixTheme.textStyles.body2,
-                    color = colors.onSecondaryContainer
-                )
-            }
+            Text(
+                text = current.technicalDetails,
+                style = MiuixTheme.textStyles.body2,
+                color = colors.onSurfaceVariantSummary
+            )
 
             Spacer(modifier = Modifier.height(16.dp))
 

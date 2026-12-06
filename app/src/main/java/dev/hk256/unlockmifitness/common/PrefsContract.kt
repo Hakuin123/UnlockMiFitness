@@ -23,7 +23,7 @@ object PrefsContract {
      * 功能开关变更后的生效时机，统一用于 Snackbar 提示与 BottomSheet 底部标签。
      */
     enum class EffectTiming(val label: String) {
-        IMMEDIATE("已即时生效"),
+        IMMEDIATE("即时生效"),
         RESTART_HOST("重启小米运动健康 APP 后生效")
     }
 
