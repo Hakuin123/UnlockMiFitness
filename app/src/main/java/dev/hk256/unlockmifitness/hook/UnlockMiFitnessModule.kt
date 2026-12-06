@@ -85,7 +85,8 @@ class UnlockMiFitnessModule() : XposedModule() {
         if (param.packageName != PrefsContract.TARGET_PACKAGE) {
             return
         }
-        val processName = param.applicationInfo.processName ?: param.packageName
+        // applicationInfo.processName 恒为清单声明的默认主进程名，需通过 Application.getProcessName() 获取真实子进程名
+        val processName = Application.getProcessName()?.takeIf { it.isNotEmpty() } ?: param.packageName
         installAllHooks(param.classLoader, processName)
     }
 
@@ -246,7 +247,6 @@ class UnlockMiFitnessModule() : XposedModule() {
                 false,
                 classLoader
             )
-            val prefInstance = prefClass.getDeclaredField("INSTANCE").get(null)
             val setForegroundMethod = prefClass.getDeclaredMethod("setAppForeground", Boolean::class.javaPrimitiveType)
             val isForegroundMethod = prefClass.getDeclaredMethod("isAppForeground")
 
@@ -313,6 +313,8 @@ class UnlockMiFitnessModule() : XposedModule() {
                     }
                     if (processName == PrefsContract.TARGET_PACKAGE) {
                         runCatching {
+                            // 延后至生命周期协程实际执行时再读取 INSTANCE，避免在 onPackageReady 阶段过早触发宿主单例 <clinit>
+                            val prefInstance = prefClass.getDeclaredField("INSTANCE").get(null)
                             setForegroundMethod.invoke(prefInstance, isHostAppInForeground(classLoader))
                         }
                     }
@@ -794,8 +796,12 @@ class UnlockMiFitnessModule() : XposedModule() {
         lastKnownPhoneDndState = isPhoneDndActive(app)
 
         val onPhoneZenChanged = { source: String ->
-            executor.execute {
-                handlePhoneDndChanged(app, helperClass, source)
+            // 热重载关闭线程池瞬间若恰有主线程广播/Observer 回调排队到达，捕获 RejectedExecutionException 防止宿主崩溃
+            try {
+                executor.execute {
+                    handlePhoneDndChanged(app, helperClass, source)
+                }
+            } catch (_: Throwable) {
             }
         }
 
