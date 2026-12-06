@@ -126,7 +126,6 @@ import top.yukonga.miuix.kmp.basic.TopAppBar
 import top.yukonga.miuix.kmp.icon.MiuixIcons
 import top.yukonga.miuix.kmp.icon.symbol.BatteryNew100Charging
 import top.yukonga.miuix.kmp.icon.symbol.Blocklist
-import top.yukonga.miuix.kmp.icon.symbol.ECard
 import top.yukonga.miuix.kmp.icon.symbol.Hide
 import top.yukonga.miuix.kmp.icon.symbol.HighRiskCall
 import top.yukonga.miuix.kmp.icon.symbol.HomeScreen
@@ -1395,7 +1394,6 @@ private fun featureSymbolFor(key: String): VariableSymbol {
         PrefsContract.KEY_HIDE_DEVICE_BANNER -> MiuixIcons.Symbol.Blocklist
         PrefsContract.KEY_HIDE_KEEP_ALIVE_RED_DOT -> MiuixIcons.Symbol.Link
         PrefsContract.KEY_HIDE_DIAL_MARKET_RED_DOT -> MiuixIcons.Symbol.MarkAllAsRead
-        PrefsContract.KEY_HIDE_MINE_VIP_CARD -> MiuixIcons.Symbol.ECard
         else -> MiuixIcons.Symbol.XiaomiSmartBand
     }
 }

@@ -13,6 +13,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.PowerManager
 import android.os.Process
 import android.os.SystemClock
 import android.provider.Settings
@@ -22,6 +23,7 @@ import dev.hk256.unlockmifitness.common.PrefsContract
 import io.github.libxposed.api.XposedInterface
 import io.github.libxposed.api.XposedModule
 import io.github.libxposed.api.XposedModuleInterface
+import java.io.IOException
 import java.lang.ref.WeakReference
 import java.lang.reflect.Field
 import java.lang.reflect.Method
@@ -45,6 +47,7 @@ class UnlockMiFitnessModule() : XposedModule() {
     private val miuiFuncScopeDepth = ThreadLocal<Int>()
     private val suppressInitForegroundResetDepth = ThreadLocal<Int>()
     private val inGetDeviceZenRulesDepth = ThreadLocal<Int>()
+    private val ignoreBatteryOptScopeDepth = ThreadLocal<Int>()
 
     // B2 勿扰双向同步运行态：防重复注册、防手环与手机互相触发乒乓回环、以及热重载时干净释放资源
     private val zenListenerRegistered = AtomicBoolean(false)
@@ -95,6 +98,7 @@ class UnlockMiFitnessModule() : XposedModule() {
         miuiFuncScopeDepth.remove()
         suppressInitForegroundResetDepth.remove()
         inGetDeviceZenRulesDepth.remove()
+        ignoreBatteryOptScopeDepth.remove()
         unregisterZenModeBridge()
         cachedRemotePrefs = null
         return true
@@ -118,7 +122,8 @@ class UnlockMiFitnessModule() : XposedModule() {
         installBatteryFullNotifyHook(classLoader)
         installSleepSnoreHooks(classLoader)
         installZenModeSyncHooks(classLoader)
-        log(Log.INFO, TAG, "进程 $processName 的 A1-A5 与 B2 钩子挂载完毕")
+        installPurifyHooks(classLoader)
+        log(Log.INFO, TAG, "进程 $processName 的解锁与净化钩子挂载完毕")
     }
 
     /**
@@ -778,6 +783,224 @@ class UnlockMiFitnessModule() : XposedModule() {
         }
     }
 
+    /**
+     * P1-P4：应用净化（首页底部广告、设备页广告、防断连保护红点、表盘市场红点）
+     */
+    private fun installPurifyHooks(classLoader: ClassLoader) {
+        installRnNetworkPurifyHook(classLoader)
+        installNativeBannerPurifyHooks(classLoader)
+        installKeepAliveRedDotPurifyHooks(classLoader)
+        installDialMarketRedDotPurifyHooks(classLoader)
+    }
+
+    /**
+     * 拦截 React Native 首页（HealthHome）的运营广告请求。
+     *
+     * NetworkingModule.sendRequest 对 sendRequestInternal 包裹了 try-catch 并回调 JS 网络失败事件，
+     * 因此此处必须使用 ExceptionMode.PASSTHROUGH 透传受控 IOException，避免 PROTECTIVE 模式吞掉异常回退原方法；
+     * 首页 OperationalBanner 捕获失败后返回空列表，无多余留白。
+     */
+    private fun installRnNetworkPurifyHook(classLoader: ClassLoader) {
+        hookSafely("Purify:NetworkingModule.sendRequestInternal") {
+            val networkingClass = Class.forName(
+                "com.facebook.react.modules.network.NetworkingModule",
+                false,
+                classLoader
+            )
+            runCatching {
+                deoptimize(findMethodByNameAndArity(networkingClass, "sendRequest", 9))
+            }
+            val sendInternalMethod = findMethodByNameAndArity(networkingClass, "sendRequestInternal", 9)
+            hook(sendInternalMethod)
+                .setId("purify_rn_networking_send_request")
+                .setExceptionMode(XposedInterface.ExceptionMode.PASSTHROUGH)
+                .intercept { chain ->
+                    val shouldBlock = runCatching {
+                        val url = chain.args.getOrNull(1) as? String ?: return@runCatching false
+                        url.contains(RN_PATH_BANNER_LIST) &&
+                            isFeatureEnabled(PrefsContract.KEY_HIDE_HOME_BANNER)
+                    }.getOrDefault(false)
+
+                    if (shouldBlock) {
+                        throw IOException("Blocked by UnlockMiFitness")
+                    }
+                    chain.proceed()
+                }
+        }
+    }
+
+    /**
+     * 拦截设备页原生广告 Banner 与首页旧版原生 OperationalBannerAdapter（兜底）。
+     */
+    private fun installNativeBannerPurifyHooks(classLoader: ClassLoader) {
+        hookSafely("Purify:DeviceTabV4ViewModel.fillBannerList") {
+            val vmClass = Class.forName(
+                "com.xiaomi.fitness.device.manager.ui.tab.DeviceTabV4ViewModel",
+                false,
+                classLoader
+            )
+            runCatching { deoptimize(vmClass.getDeclaredMethod("addBannerItemWhenHasDevice")) }
+            runCatching { deoptimize(vmClass.getDeclaredMethod("addBannerItemWhenNoDevice")) }
+            val fillBannerMethod = findMethodByNameAndArity(vmClass, "fillBannerList", 3)
+            hook(fillBannerMethod)
+                .setId("purify_device_tab_fill_banner")
+                .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                .intercept { chain ->
+                    if (isFeatureEnabled(PrefsContract.KEY_HIDE_DEVICE_BANNER)) {
+                        null
+                    } else {
+                        chain.proceed()
+                    }
+                }
+        }
+
+        hookSafely("Purify:OperationalBannerAdapter.bindData") {
+            val adapterClass = Class.forName(
+                "com.xiaomi.fitness.homepage.banner.OperationalBannerAdapter",
+                false,
+                classLoader
+            )
+            val bindDataMethod = adapterClass.getDeclaredMethod("bindData", List::class.java)
+            hook(bindDataMethod)
+                .setId("purify_home_native_banner_bind")
+                .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                .intercept { chain ->
+                    if (isFeatureEnabled(PrefsContract.KEY_HIDE_HOME_BANNER)) {
+                        chain.proceed(arrayOf(emptyList<Any>()))
+                    } else {
+                        chain.proceed()
+                    }
+                }
+        }
+    }
+
+    /**
+     * 隐藏「设备 -> 系统设置 -> 手环防断连保护」红点，以及底部「设备」Tab 上由防断连引起的红点。
+     * 仅屏蔽 TabContentItem type=9（系统设置入口）与 type=112（防断连保护），不影响固件更新红点与正常点击跳转。
+     */
+    private fun installKeepAliveRedDotPurifyHooks(classLoader: ClassLoader) {
+        hookSafely("Purify:TabContentItem.getRightTextWithDot") {
+            val itemClass = Class.forName(
+                "com.xiaomi.fitness.device.manager.export.bean.TabContentItem",
+                false,
+                classLoader
+            )
+            val getTypeMethod = itemClass.getDeclaredMethod("getType")
+            val getDotMethod = itemClass.getDeclaredMethod("getRightTextWithDot")
+            hook(getDotMethod)
+                .setId("purify_keep_alive_tab_item_dot")
+                .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                .intercept { chain ->
+                    val item = chain.thisObject
+                    if (item != null && isFeatureEnabled(PrefsContract.KEY_HIDE_KEEP_ALIVE_RED_DOT)) {
+                        val type = runCatching { getTypeMethod.invoke(item) as? Int }.getOrNull()
+                        if (type == TAB_ITEM_TYPE_SYSTEM_SETTINGS || type == TAB_ITEM_TYPE_KEEP_ALIVE) {
+                            return@intercept null
+                        }
+                    }
+                    chain.proceed()
+                }
+        }
+
+        // 在 MainActivity.refreshDeviceTabIcon 局部作用域内放行电池优化检测，
+        // 避免直接 Hook 混淆工具类，且与表盘市场红点在底部设备 Tab 上保持独立控制
+        hookSafely("Purify:PowerManager.isIgnoringBatteryOptimizations") {
+            val method = PowerManager::class.java.getDeclaredMethod(
+                "isIgnoringBatteryOptimizations",
+                String::class.java
+            )
+            hook(method)
+                .setId("purify_keep_alive_battery_opt_scope")
+                .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                .intercept { chain ->
+                    if ((ignoreBatteryOptScopeDepth.get() ?: 0) > 0) {
+                        true
+                    } else {
+                        chain.proceed()
+                    }
+                }
+        }
+
+        hookWithScope(
+            label = "Purify:MainActivity.refreshDeviceTabIcon",
+            hookId = "purify_main_refresh_device_tab_icon",
+            featureKey = PrefsContract.KEY_HIDE_KEEP_ALIVE_RED_DOT,
+            scopeDepth = ignoreBatteryOptScopeDepth
+        ) {
+            val mainActivityClass = Class.forName(
+                "com.xiaomi.fitness.main.MainActivity",
+                false,
+                classLoader
+            )
+            mainActivityClass.getDeclaredMethod("refreshDeviceTabIcon")
+        }
+    }
+
+    /**
+     * 隐藏设备页「表盘市场」卡片红点及底部「设备」Tab 上由表盘市场引起的红点，不影响点击进入表盘市场。
+     */
+    private fun installDialMarketRedDotPurifyHooks(classLoader: ClassLoader) {
+        hookSafely("Purify:FacePreference.redPoint") {
+            val prefClass = Class.forName(
+                "com.xiaomi.fitness.watch.face.helper.FacePreference",
+                false,
+                classLoader
+            )
+            runCatching {
+                val helperImplClass = Class.forName(
+                    "com.xiaomi.fitness.watch.face.export.FaceHelperImpl",
+                    false,
+                    classLoader
+                )
+                deoptimize(helperImplClass.getDeclaredMethod("getFaceEntranceRedPoint", String::class.java))
+                deoptimize(helperImplClass.getDeclaredMethod("getFaceEntranceOperationRedPoint", String::class.java))
+            }
+
+            val getRedPoint = prefClass.getDeclaredMethod("getFaceEntranceRedPoint", String::class.java)
+            hook(getRedPoint)
+                .setId("purify_face_entrance_red_point")
+                .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                .intercept { chain ->
+                    if (isFeatureEnabled(PrefsContract.KEY_HIDE_DIAL_MARKET_RED_DOT)) {
+                        false
+                    } else {
+                        chain.proceed()
+                    }
+                }
+
+            val getOpRedPoint = prefClass.getDeclaredMethod("getFaceEntranceOperationRedPoint", String::class.java)
+            hook(getOpRedPoint)
+                .setId("purify_face_entrance_op_red_point")
+                .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                .intercept { chain ->
+                    if (isFeatureEnabled(PrefsContract.KEY_HIDE_DIAL_MARKET_RED_DOT)) {
+                        false
+                    } else {
+                        chain.proceed()
+                    }
+                }
+        }
+
+        hookSafely("Purify:DeviceFaceEntranceViewV4.showRedPoint") {
+            val viewClass = Class.forName(
+                "com.xiaomi.fitness.device.manager.ui.tab.DeviceFaceEntranceViewV4",
+                false,
+                classLoader
+            )
+            val showRedPointMethod = viewClass.getDeclaredMethod("showRedPoint", Boolean::class.javaPrimitiveType)
+            hook(showRedPointMethod)
+                .setId("purify_face_entrance_view_show_red_point")
+                .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                .intercept { chain ->
+                    if (isFeatureEnabled(PrefsContract.KEY_HIDE_DIAL_MARKET_RED_DOT)) {
+                        chain.proceed(arrayOf(false))
+                    } else {
+                        chain.proceed()
+                    }
+                }
+        }
+    }
+
     private fun registerStandardZenModeBridge(classLoader: ClassLoader, helperClass: Class<*>) {
         if (!zenListenerRegistered.compareAndSet(false, true)) {
             return
@@ -1165,5 +1388,8 @@ class UnlockMiFitnessModule() : XposedModule() {
         private const val ZEN_LOOP_SUPPRESS_MS = 2000L
         private const val LEVEL_INVALID = -1
         private const val LEVEL_NO_RESTRICT = 0
+        private const val RN_PATH_BANNER_LIST = "/ops/v1/resource/banner_list"
+        private const val TAB_ITEM_TYPE_SYSTEM_SETTINGS = 9
+        private const val TAB_ITEM_TYPE_KEEP_ALIVE = 112
     }
 }

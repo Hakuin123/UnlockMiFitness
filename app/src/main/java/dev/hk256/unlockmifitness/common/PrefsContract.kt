@@ -16,6 +16,12 @@ object PrefsContract {
     const val KEY_SLEEP_SNORE = "enable_sleep_snore"
     const val KEY_ZEN_MODE_SYNC = "enable_zen_mode_sync"
 
+    // 应用净化功能开关
+    const val KEY_HIDE_HOME_BANNER = "purify_hide_home_banner"
+    const val KEY_HIDE_DEVICE_BANNER = "purify_hide_device_banner"
+    const val KEY_HIDE_KEEP_ALIVE_RED_DOT = "purify_hide_keep_alive_red_dot"
+    const val KEY_HIDE_DIAL_MARKET_RED_DOT = "purify_hide_dial_market_red_dot"
+
     // 实验性功能默认关闭，不纳入主页常规功能列表，仅在设置 -> 实验性功能中经二次确认后开启
     const val KEY_FORCE_GLOBAL_XIAOMI = "enable_force_global_xiaomi"
 
@@ -80,4 +86,37 @@ object PrefsContract {
             effectTiming = EffectTiming.RESTART_HOST
         )
     )
+
+    val PURIFY_SPECS: List<FeatureToggleSpec> = listOf(
+        FeatureToggleSpec(
+            key = KEY_HIDE_HOME_BANNER,
+            title = "隐藏首页底部广告",
+            summary = "隐藏健康首页底部的运营推广 Banner",
+            technicalDetails = "拦截 React Native 首页 NetworkingModule.sendRequestInternal 中的 /ops/v1/resource/banner_list 请求，令 OperationalBanner 静默降级为空且零留白，并兜底清空旧版原生 OperationalBannerAdapter 数据。",
+            effectTiming = EffectTiming.RESTART_HOST
+        ),
+        FeatureToggleSpec(
+            key = KEY_HIDE_DEVICE_BANNER,
+            title = "隐藏设备页广告",
+            summary = "隐藏设备页运营推广 Banner，保留权限与通知提醒卡片",
+            technicalDetails = "拦截 DeviceTabV4ViewModel.fillBannerList，同时覆盖已绑定（resourceId=12）与未绑定设备（resourceId=11）场景，不向列表插入广告位且不影响权限提醒卡片。",
+            effectTiming = EffectTiming.RESTART_HOST
+        ),
+        FeatureToggleSpec(
+            key = KEY_HIDE_KEEP_ALIVE_RED_DOT,
+            title = "隐藏防断连保护红点",
+            summary = "隐藏设备-系统设置-手环防断连保护及对应入口红点",
+            technicalDetails = "拦截 TabContentItem.getRightTextWithDot，仅对系统设置入口（type=9）与防断连保护项（type=112）返回 null（不影响固件更新红点与点击跳转），并在 MainActivity.refreshDeviceTabIcon 作用域内局部放行电池优化检测以消除底部设备 Tab 对应红点。",
+            effectTiming = EffectTiming.RESTART_HOST
+        ),
+        FeatureToggleSpec(
+            key = KEY_HIDE_DIAL_MARKET_RED_DOT,
+            title = "隐藏表盘市场红点",
+            summary = "隐藏设备页表盘市场卡片及底部设备 Tab 对应红点",
+            technicalDetails = "拦截 FacePreference.getFaceEntranceRedPoint / getFaceEntranceOperationRedPoint 恒返回 false，同时在 DeviceFaceEntranceViewV4.showRedPoint 中强制隐藏红点视图，不影响正常点击打开表盘市场。",
+            effectTiming = EffectTiming.RESTART_HOST
+        )
+    )
+
+    val ALL_FEATURE_SPECS: List<FeatureToggleSpec> = FEATURE_SPECS + PURIFY_SPECS
 }
