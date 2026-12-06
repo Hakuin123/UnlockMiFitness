@@ -125,8 +125,13 @@ import top.yukonga.miuix.kmp.basic.TextButton
 import top.yukonga.miuix.kmp.basic.TopAppBar
 import top.yukonga.miuix.kmp.icon.MiuixIcons
 import top.yukonga.miuix.kmp.icon.symbol.BatteryNew100Charging
+import top.yukonga.miuix.kmp.icon.symbol.Blocklist
+import top.yukonga.miuix.kmp.icon.symbol.ECard
+import top.yukonga.miuix.kmp.icon.symbol.Hide
 import top.yukonga.miuix.kmp.icon.symbol.HighRiskCall
 import top.yukonga.miuix.kmp.icon.symbol.HomeScreen
+import top.yukonga.miuix.kmp.icon.symbol.Link
+import top.yukonga.miuix.kmp.icon.symbol.MarkAllAsRead
 import top.yukonga.miuix.kmp.icon.symbol.NotificationMuted
 import top.yukonga.miuix.kmp.icon.symbol.Schedule
 import top.yukonga.miuix.kmp.icon.symbol.Settings as SettingsSymbol
@@ -228,12 +233,17 @@ private sealed interface AppRoute : NavKey {
         override val routeId: String = "about"
     }
 
+    data object OpenSourceLicenses : AppRoute {
+        override val routeId: String = "open_source_licenses"
+    }
+
     companion object {
         fun fromRouteId(id: String): AppRoute = when (id) {
             Environment.routeId -> Environment
             Experimental.routeId -> Experimental
             Theme.routeId -> Theme
             About.routeId -> About
+            OpenSourceLicenses.routeId -> OpenSourceLicenses
             else -> Main
         }
     }
@@ -421,7 +431,7 @@ private fun UnlockMiFitnessApp(
     }
     val toggleMap = remember(remotePrefs) {
         mutableStateMapOf<String, Boolean>().apply {
-            for (spec in PrefsContract.FEATURE_SPECS) {
+            for (spec in PrefsContract.ALL_FEATURE_SPECS) {
                 put(spec.key, remotePrefs?.getBoolean(spec.key, spec.defaultValue) ?: spec.defaultValue)
             }
         }
@@ -683,6 +693,19 @@ private fun UnlockMiFitnessApp(
                 appIcon = selfAppIcon,
                 snackbarHostState = snackbarHostState,
                 onShowMessage = showSnackbar,
+                onOpenLicenses = {
+                    if (AppRoute.OpenSourceLicenses !in navController.backStack) {
+                        navController.push(AppRoute.OpenSourceLicenses)
+                    }
+                },
+                onBack = { navController.pop() }
+            )
+        }
+
+        entry<AppRoute.OpenSourceLicenses>(swipeDismiss = swipeDismiss) {
+            OpenSourceLicensesScreen(
+                snackbarHostState = snackbarHostState,
+                onShowMessage = showSnackbar,
                 onBack = { navController.pop() }
             )
         }
@@ -809,6 +832,34 @@ private fun HomeTabContent(
 
         items(
             items = PrefsContract.FEATURE_SPECS,
+            key = { it.key }
+        ) { spec ->
+            val featuresEnabled = canEditSwitches && masterEnabled
+            val checked = toggleMap[spec.key] ?: spec.defaultValue
+            Card(
+                modifier = Modifier.fillMaxWidth(),
+                insideMargin = PaddingValues(0.dp)
+            ) {
+                FeatureListRow(
+                    spec = spec,
+                    symbol = featureSymbolFor(spec.key),
+                    checked = checked,
+                    switchEnabled = featuresEnabled,
+                    onRowClick = { onFeatureRowClick(spec) },
+                    onCheckedChange = { newValue -> onFeatureCheckedChange(spec, newValue) }
+                )
+            }
+        }
+
+        item(key = "purify_list_header") {
+            SmallTitle(
+                text = "应用净化",
+                insideMargin = PaddingValues(start = 12.dp, end = 12.dp, top = 4.dp, bottom = 0.dp)
+            )
+        }
+
+        items(
+            items = PrefsContract.PURIFY_SPECS,
             key = { it.key }
         ) { spec ->
             val featuresEnabled = canEditSwitches && masterEnabled
@@ -1340,6 +1391,11 @@ private fun featureSymbolFor(key: String): VariableSymbol {
         PrefsContract.KEY_BATTERY_FULL_NOTIFY -> MiuixIcons.Symbol.BatteryNew100Charging
         PrefsContract.KEY_SLEEP_SNORE -> MiuixIcons.Symbol.Sleep
         PrefsContract.KEY_ZEN_MODE_SYNC -> MiuixIcons.Symbol.NotificationMuted
+        PrefsContract.KEY_HIDE_HOME_BANNER -> MiuixIcons.Symbol.Hide
+        PrefsContract.KEY_HIDE_DEVICE_BANNER -> MiuixIcons.Symbol.Blocklist
+        PrefsContract.KEY_HIDE_KEEP_ALIVE_RED_DOT -> MiuixIcons.Symbol.Link
+        PrefsContract.KEY_HIDE_DIAL_MARKET_RED_DOT -> MiuixIcons.Symbol.MarkAllAsRead
+        PrefsContract.KEY_HIDE_MINE_VIP_CARD -> MiuixIcons.Symbol.ECard
         else -> MiuixIcons.Symbol.XiaomiSmartBand
     }
 }

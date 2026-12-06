@@ -35,6 +35,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.BugReport
+import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.Palette
 import androidx.compose.material.icons.rounded.Person
@@ -655,6 +656,7 @@ internal fun AboutScreen(
     appIcon: ImageBitmap?,
     snackbarHostState: SnackbarHostState,
     onShowMessage: (String) -> Unit,
+    onOpenLicenses: () -> Unit,
     onBack: () -> Unit
 ) {
     val context = LocalContext.current
@@ -980,6 +982,22 @@ internal fun AboutScreen(
                             )
                         }
 
+                        Card(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .then(blurModifier),
+                            colors = cardColors,
+                            insideMargin = PaddingValues(0.dp),
+                        ) {
+                            ArrowPreference(
+                                title = "第三方开源许可",
+                                startAction = {
+                                    MiuixItemVectorIcon(Icons.Rounded.Description)
+                                },
+                                onClick = onOpenLicenses
+                            )
+                        }
+
                         Spacer(
                             modifier = Modifier.height(
                                 WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding() +
@@ -994,7 +1012,7 @@ internal fun AboutScreen(
 }
 
 @Composable
-private fun BackNavButton(onClick: () -> Unit) {
+internal fun BackNavButton(onClick: () -> Unit) {
     IconButton(
         onClick = onClick,
         modifier = Modifier.padding(start = 8.dp)

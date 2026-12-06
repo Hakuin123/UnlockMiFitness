@@ -53,6 +53,15 @@ android {
             excludes += "/META-INF/{AL2.0,LGPL2.1}"
         }
     }
+
+    sourceSets {
+        getByName("main") {
+            // 挂载构建期自动生成的开源许可 JSON 资产目录
+            assets.directories.add(
+                layout.buildDirectory.dir("generated/openSourceLicenses/assets").get().asFile.path
+            )
+        }
+    }
 }
 
 dependencies {
@@ -72,3 +81,5 @@ dependencies {
     implementation("top.yukonga.miuix.kmp:miuix-icons-symbol:$miuixVersion")
     implementation("androidx.compose.material:material-icons-extended:1.7.8")
 }
+
+apply(from = rootProject.file("gradle/open-source-licenses.gradle.kts"))

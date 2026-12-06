@@ -1,0 +1,16 @@
+[
+  {
+    "id": "kernelsu-manager",
+    "category": "reference",
+    "name": "KernelSU Manager",
+    "versionSummary": "UI 设计与动效参考",
+    "artifacts": [
+      "tiann/KernelSU (manager/)"
+    ],
+    "copyrightNotice": "Copyright © KernelSU Developers",
+    "homepageUrl": "https://github.com/tiann/KernelSU",
+    "licenses": [
+      "GPL-3.0-or-later"
+    ]
+  }
+]
