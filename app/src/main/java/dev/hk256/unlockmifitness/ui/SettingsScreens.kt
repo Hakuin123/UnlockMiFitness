@@ -33,11 +33,16 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Info
+import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.BugReport
+import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.Palette
 import androidx.compose.material.icons.rounded.Person
 import androidx.compose.material.icons.rounded.Science
+import androidx.compose.material.icons.rounded.Security
+import androidx.compose.material.icons.rounded.Smartphone
+import androidx.compose.material.icons.rounded.SystemUpdate
+import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
@@ -73,6 +78,7 @@ import dev.hk256.unlockmifitness.ui.effect.BgEffectBackground
 import dev.hk256.unlockmifitness.ui.effect.ColorBlendToken
 import dev.hk256.unlockmifitness.ui.effect.isOs3ShaderSupported
 import kotlinx.coroutines.flow.onEach
+import top.yukonga.miuix.kmp.basic.BasicComponent
 import top.yukonga.miuix.kmp.basic.ButtonDefaults
 import top.yukonga.miuix.kmp.basic.Card
 import top.yukonga.miuix.kmp.basic.CardDefaults
@@ -111,6 +117,7 @@ private const val GITHUB_REPO_URL = "https://github.com/Hakuin123/UnlockMiFitnes
 private const val DEVELOPER_NAME = "白隐Hakuin"
 
 internal enum class SettingsRoute {
+    ENVIRONMENT,
     EXPERIMENTAL,
     THEME,
     ABOUT
@@ -129,38 +136,45 @@ internal fun SettingsTabContent(
     onCheckUpdateChange: (Boolean) -> Unit,
     onNavigate: (SettingsRoute) -> Unit
 ) {
+    val envSummary = remember(connectionState, targetAppInfo) {
+        val hostPart = targetAppInfo?.versionDisplay ?: "宿主未安装"
+        val frameworkPart = when (connectionState) {
+            FrameworkConnectionState.Checking -> "框架检测中"
+            is FrameworkConnectionState.Connected -> connectionState.frameworkName
+            FrameworkConnectionState.Disconnected -> "模块未激活"
+        }
+        "$hostPart · $frameworkPart"
+    }
+
     LazyColumn(
         modifier = Modifier
             .fillMaxSize()
+            .scrollEndHaptic()
+            .overScrollVertical()
             .then(nestedScrollModifier),
         contentPadding = PaddingValues(
             start = 12.dp,
             end = 12.dp,
-            top = contentPadding.calculateTopPadding() + 8.dp,
+            top = contentPadding.calculateTopPadding() + 12.dp,
             bottom = contentPadding.calculateBottomPadding() + 24.dp
         ),
-        verticalArrangement = Arrangement.spacedBy(10.dp)
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+        overscrollEffect = null
     ) {
-        item(key = "env_info_header") {
-            SmallTitle(
-                text = "目标宿主与运行环境",
-                insideMargin = PaddingValues(horizontal = 12.dp, vertical = 4.dp)
-            )
-        }
-
-        item(key = "env_info_card") {
-            EnvironmentInfoCard(
-                connectionState = connectionState,
-                targetAppInfo = targetAppInfo,
-                moduleVersionDisplay = moduleVersionDisplay
-            )
-        }
-
-        item(key = "general_header") {
-            SmallTitle(
-                text = "通用与高级",
-                insideMargin = PaddingValues(start = 12.dp, end = 12.dp, top = 6.dp, bottom = 4.dp)
-            )
+        item(key = "env_entry_card") {
+            Card(
+                modifier = Modifier.fillMaxWidth(),
+                insideMargin = PaddingValues(0.dp)
+            ) {
+                ArrowPreference(
+                    title = "运行环境",
+                    summary = envSummary,
+                    startAction = {
+                        MiuixItemVectorIcon(Icons.Rounded.Smartphone)
+                    },
+                    onClick = { onNavigate(SettingsRoute.ENVIRONMENT) }
+                )
+            }
         }
 
         item(key = "experimental_card") {
@@ -171,7 +185,7 @@ internal fun SettingsTabContent(
                 ArrowPreference(
                     title = "实验性功能",
                     startAction = {
-                        PreferenceVectorIcon(Icons.Rounded.Science)
+                        MiuixItemVectorIcon(Icons.Rounded.Science)
                     },
                     onClick = { onNavigate(SettingsRoute.EXPERIMENTAL) }
                 )
@@ -186,7 +200,7 @@ internal fun SettingsTabContent(
                 ArrowPreference(
                     title = "主题设置",
                     startAction = {
-                        PreferenceVectorIcon(Icons.Rounded.Palette)
+                        MiuixItemVectorIcon(Icons.Rounded.Palette)
                     },
                     onClick = { onNavigate(SettingsRoute.THEME) }
                 )
@@ -206,7 +220,10 @@ internal fun SettingsTabContent(
                         "从 GitHub 获取最新 Release 版本"
                     },
                     startAction = {
-                        PreferenceSymbolIcon(MiuixIcons.Symbol.Update)
+                        MiuixItemSymbolIcon(
+                            symbol = MiuixIcons.Symbol.Update,
+                            enabled = !isCheckingUpdate
+                        )
                     },
                     enabled = !isCheckingUpdate,
                     onClick = onCheckUpdateNow
@@ -216,7 +233,10 @@ internal fun SettingsTabContent(
                     checked = uiSettings.checkUpdateEnabled,
                     onCheckedChange = onCheckUpdateChange,
                     title = "启动时自动检查更新",
-                    summary = "每次启动模块时自动检查新版本"
+                    summary = "每次启动模块时自动检查新版本",
+                    startAction = {
+                        MiuixItemVectorIcon(Icons.Rounded.SystemUpdate)
+                    }
                 )
             }
         }
@@ -230,7 +250,7 @@ internal fun SettingsTabContent(
                     title = "关于",
                     summary = "UnlockMiFitness $moduleVersionDisplay",
                     startAction = {
-                        PreferenceVectorIcon(Icons.Filled.Info)
+                        MiuixItemVectorIcon(Icons.Rounded.Info)
                     },
                     onClick = { onNavigate(SettingsRoute.ABOUT) }
                 )
@@ -240,11 +260,14 @@ internal fun SettingsTabContent(
 }
 
 @Composable
-private fun EnvironmentInfoCard(
+internal fun EnvironmentInfoScreen(
     connectionState: FrameworkConnectionState,
     targetAppInfo: TargetAppInfo?,
-    moduleVersionDisplay: String
+    moduleVersionDisplay: String,
+    snackbarHostState: SnackbarHostState,
+    onBack: () -> Unit
 ) {
+    val scrollBehavior = MiuixScrollBehavior()
     val frameworkDisplay = when (connectionState) {
         FrameworkConnectionState.Checking -> "检测中"
         is FrameworkConnectionState.Connected ->
@@ -261,10 +284,12 @@ private fun EnvironmentInfoCard(
     val deviceDisplay = "${Build.BRAND} ${Build.MODEL}"
     val androidDisplay = "Android ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT})"
 
-    val rows = listOf(
-        "小米运动健康 APP 包名" to PrefsContract.TARGET_PACKAGE,
+    val hostRows = listOf(
+        "客户端包名" to PrefsContract.TARGET_PACKAGE,
         "客户端版本" to (targetAppInfo?.versionDisplay ?: "未安装"),
-        "Target SDK" to hostTargetSdk,
+        "Target SDK" to hostTargetSdk
+    )
+    val runtimeRows = listOf(
         "模块版本" to moduleVersionDisplay,
         "Xposed 框架" to frameworkDisplay,
         "远程配置通道" to remotePrefsDisplay,
@@ -272,6 +297,61 @@ private fun EnvironmentInfoCard(
         "系统版本" to androidDisplay
     )
 
+    Scaffold(
+        modifier = Modifier.fillMaxSize(),
+        topBar = {
+            TopAppBar(
+                title = "运行环境",
+                navigationIcon = {
+                    BackNavButton(onClick = onBack)
+                },
+                scrollBehavior = scrollBehavior
+            )
+        },
+        snackbarHost = {
+            SnackbarHost(state = snackbarHostState)
+        }
+    ) { innerPadding ->
+        LazyColumn(
+            modifier = Modifier
+                .fillMaxSize()
+                .scrollEndHaptic()
+                .overScrollVertical()
+                .nestedScroll(scrollBehavior.nestedScrollConnection),
+            contentPadding = PaddingValues(
+                start = 12.dp,
+                end = 12.dp,
+                top = innerPadding.calculateTopPadding() + 8.dp,
+                bottom = innerPadding.calculateBottomPadding() + 24.dp
+            ),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+            overscrollEffect = null
+        ) {
+            item(key = "host_section") {
+                Column(modifier = Modifier.fillMaxWidth()) {
+                    SmallTitle(
+                        text = "目标宿主",
+                        insideMargin = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
+                    )
+                    KeyValueListCard(rows = hostRows)
+                }
+            }
+
+            item(key = "runtime_section") {
+                Column(modifier = Modifier.fillMaxWidth()) {
+                    SmallTitle(
+                        text = "模块与系统环境",
+                        insideMargin = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
+                    )
+                    KeyValueListCard(rows = runtimeRows)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun KeyValueListCard(rows: List<Pair<String, String>>) {
     Card(
         modifier = Modifier.fillMaxWidth(),
         insideMargin = PaddingValues(horizontal = 16.dp, vertical = 6.dp)
@@ -349,14 +429,17 @@ internal fun ExperimentalSettingsScreen(
         LazyColumn(
             modifier = Modifier
                 .fillMaxSize()
+                .scrollEndHaptic()
+                .overScrollVertical()
                 .nestedScroll(scrollBehavior.nestedScrollConnection),
             contentPadding = PaddingValues(
                 start = 12.dp,
                 end = 12.dp,
-                top = innerPadding.calculateTopPadding() + 8.dp,
+                top = innerPadding.calculateTopPadding() + 12.dp,
                 bottom = innerPadding.calculateBottomPadding() + 24.dp
             ),
-            verticalArrangement = Arrangement.spacedBy(10.dp)
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+            overscrollEffect = null
         ) {
             item(key = "experimental_warning_card") {
                 val colors = MiuixTheme.colorScheme
@@ -396,6 +479,12 @@ internal fun ExperimentalSettingsScreen(
                         } else {
                             "需先激活模块并开启总开关后方可修改"
                         },
+                        startAction = {
+                            MiuixItemVectorIcon(
+                                imageVector = Icons.Rounded.Security,
+                                enabled = remoteSwitchEnabled
+                            )
+                        },
                         enabled = remoteSwitchEnabled
                     )
                 }
@@ -416,7 +505,10 @@ internal fun ExperimentalSettingsScreen(
                             }
                         },
                         title = "占位",
-                        summary = "预留实验性功能占位项"
+                        summary = "预留实验性功能占位项",
+                        startAction = {
+                            MiuixItemVectorIcon(Icons.Rounded.Tune)
+                        }
                     )
                 }
             }
@@ -494,6 +586,8 @@ internal fun ThemeSettingsScreen(
         LazyColumn(
             modifier = Modifier
                 .fillMaxSize()
+                .scrollEndHaptic()
+                .overScrollVertical()
                 .nestedScroll(scrollBehavior.nestedScrollConnection),
             contentPadding = PaddingValues(
                 start = 12.dp,
@@ -501,7 +595,8 @@ internal fun ThemeSettingsScreen(
                 top = innerPadding.calculateTopPadding() + 8.dp,
                 bottom = innerPadding.calculateBottomPadding() + 24.dp
             ),
-            verticalArrangement = Arrangement.spacedBy(12.dp)
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+            overscrollEffect = null
         ) {
             item(key = "dark_mode_section") {
                 Column(modifier = Modifier.fillMaxWidth()) {
@@ -541,7 +636,10 @@ internal fun ThemeSettingsScreen(
                             checked = uiSettings.monetEnabled,
                             onCheckedChange = onMonetChange,
                             title = "启用 Monet 颜色",
-                            summary = "跟随系统壁纸动态取色（占位）"
+                            summary = "跟随系统壁纸动态取色（占位）",
+                            startAction = {
+                                MiuixItemVectorIcon(Icons.Rounded.AutoAwesome)
+                            }
                         )
                     }
                 }
@@ -833,29 +931,13 @@ internal fun AboutScreen(
                             colors = cardColors,
                             insideMargin = PaddingValues(0.dp),
                         ) {
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(horizontal = 16.dp, vertical = 14.dp),
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                PreferenceVectorIcon(Icons.Rounded.Person)
-                                Spacer(modifier = Modifier.width(12.dp))
-                                Column(modifier = Modifier.weight(1f)) {
-                                    Text(
-                                        text = "开发者",
-                                        style = MiuixTheme.textStyles.headline1,
-                                        fontWeight = FontWeight.Medium,
-                                        color = colorScheme.onSurface
-                                    )
-                                    Spacer(modifier = Modifier.height(2.dp))
-                                    Text(
-                                        text = DEVELOPER_NAME,
-                                        style = MiuixTheme.textStyles.body2,
-                                        color = colorScheme.onSurfaceVariantSummary
-                                    )
+                            BasicComponent(
+                                title = "开发者",
+                                summary = DEVELOPER_NAME,
+                                startAction = {
+                                    MiuixItemVectorIcon(Icons.Rounded.Person)
                                 }
-                            }
+                            )
                         }
 
                         Card(
@@ -868,7 +950,7 @@ internal fun AboutScreen(
                             ArrowPreference(
                                 title = "在 GitHub 查看源码",
                                 startAction = {
-                                    PreferenceSymbolIcon(MiuixIcons.Symbol.Link)
+                                    MiuixItemSymbolIcon(MiuixIcons.Symbol.Link)
                                 },
                                 onClick = {
                                     if (!openExternalUrl(context, GITHUB_REPO_URL)) {
@@ -888,7 +970,7 @@ internal fun AboutScreen(
                             ArrowPreference(
                                 title = "反馈问题",
                                 startAction = {
-                                    PreferenceVectorIcon(Icons.Rounded.BugReport)
+                                    MiuixItemVectorIcon(Icons.Rounded.BugReport)
                                 },
                                 onClick = {
                                     if (!openExternalUrl(context, "$GITHUB_REPO_URL/issues")) {
@@ -926,33 +1008,51 @@ private fun BackNavButton(onClick: () -> Unit) {
     }
 }
 
+/**
+ * 统一全应用（首页功能开关、设置页及子页面条目）的左侧单色图标尺寸与间距：
+ * Miuix BasicComponent 内置 startAction 与正文的 8dp 间距，此处补充 6dp 右内边距
+ */
 @Composable
-private fun PreferenceSymbolIcon(symbol: VariableSymbol) {
-    PreferenceIconContainer(painter = rememberSymbolPainter(symbol))
+internal fun MiuixItemSymbolIcon(
+    symbol: VariableSymbol,
+    enabled: Boolean = true,
+    contentDescription: String? = null
+) {
+    MiuixItemPainterIcon(
+        painter = rememberSymbolPainter(symbol),
+        enabled = enabled,
+        contentDescription = contentDescription
+    )
 }
 
 @Composable
-private fun PreferenceVectorIcon(imageVector: ImageVector) {
-    PreferenceIconContainer(painter = rememberVectorPainter(imageVector))
+internal fun MiuixItemVectorIcon(
+    imageVector: ImageVector,
+    enabled: Boolean = true,
+    contentDescription: String? = null
+) {
+    MiuixItemPainterIcon(
+        painter = rememberVectorPainter(imageVector),
+        enabled = enabled,
+        contentDescription = contentDescription
+    )
 }
 
 @Composable
-private fun PreferenceIconContainer(painter: Painter) {
+private fun MiuixItemPainterIcon(
+    painter: Painter,
+    enabled: Boolean,
+    contentDescription: String?
+) {
     val colors = MiuixTheme.colorScheme
-    Box(
+    Icon(
+        painter = painter,
+        contentDescription = contentDescription,
+        tint = if (enabled) colors.onBackground else colors.disabledOnSecondaryVariant,
         modifier = Modifier
-            .size(32.dp)
-            .clip(RoundedCornerShape(9.dp))
-            .background(colors.primary.copy(alpha = 0.1f)),
-        contentAlignment = Alignment.Center
-    ) {
-        Icon(
-            painter = painter,
-            contentDescription = null,
-            tint = colors.primary,
-            modifier = Modifier.size(18.dp)
-        )
-    }
+            .padding(end = 6.dp)
+            .size(24.dp)
+    )
 }
 
 internal fun openExternalUrl(context: Context, url: String): Boolean {

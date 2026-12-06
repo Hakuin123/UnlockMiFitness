@@ -45,6 +45,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -57,6 +58,11 @@ import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.CheckCircleOutline
+import androidx.compose.material.icons.rounded.ErrorOutline
+import androidx.compose.material.icons.rounded.PowerSettingsNew
+import androidx.compose.material.icons.rounded.Schedule as RoundedSchedule
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -75,6 +81,7 @@ import androidx.compose.runtime.snapshots.SnapshotStateList
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
@@ -87,6 +94,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -98,6 +106,8 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
+import top.yukonga.miuix.kmp.basic.BasicComponent
+import top.yukonga.miuix.kmp.basic.BasicComponentDefaults
 import top.yukonga.miuix.kmp.basic.ButtonDefaults
 import top.yukonga.miuix.kmp.basic.Card
 import top.yukonga.miuix.kmp.basic.CardDefaults
@@ -114,12 +124,9 @@ import top.yukonga.miuix.kmp.basic.Text
 import top.yukonga.miuix.kmp.basic.TextButton
 import top.yukonga.miuix.kmp.basic.TopAppBar
 import top.yukonga.miuix.kmp.icon.MiuixIcons
-import top.yukonga.miuix.kmp.icon.symbol.AuthenticityCheck
 import top.yukonga.miuix.kmp.icon.symbol.BatteryNew100Charging
-import top.yukonga.miuix.kmp.icon.symbol.Error1
 import top.yukonga.miuix.kmp.icon.symbol.HighRiskCall
 import top.yukonga.miuix.kmp.icon.symbol.HomeScreen
-import top.yukonga.miuix.kmp.icon.symbol.Info
 import top.yukonga.miuix.kmp.icon.symbol.NotificationMuted
 import top.yukonga.miuix.kmp.icon.symbol.Schedule
 import top.yukonga.miuix.kmp.icon.symbol.Settings as SettingsSymbol
@@ -135,6 +142,7 @@ import top.yukonga.miuix.kmp.nav.core.rememberNavSystemCornerRadius
 import top.yukonga.miuix.kmp.nav.transition.NavSwipeDirection
 import top.yukonga.miuix.kmp.overlay.OverlayBottomSheet
 import top.yukonga.miuix.kmp.overlay.OverlayDialog
+import top.yukonga.miuix.kmp.preference.SwitchPreference
 import top.yukonga.miuix.kmp.symbol.VariableSymbol
 import top.yukonga.miuix.kmp.symbol.rememberSymbolPainter
 import top.yukonga.miuix.kmp.theme.MiuixTheme
@@ -143,7 +151,9 @@ import top.yukonga.miuix.kmp.theme.lightColorScheme
 import top.yukonga.miuix.kmp.utils.PagerGestureNestedScrollConnection
 import top.yukonga.miuix.kmp.utils.PagerInterceptionMode
 import top.yukonga.miuix.kmp.utils.PagerNavigationSpringSpec
+import top.yukonga.miuix.kmp.utils.overScrollVertical
 import top.yukonga.miuix.kmp.utils.pagerGestureOverride
+import top.yukonga.miuix.kmp.utils.scrollEndHaptic
 import top.yukonga.miuix.kmp.utils.springAnimateToPage
 
 private const val LSPOSED_MANAGER_PACKAGE = "org.lsposed.manager"
@@ -202,6 +212,10 @@ private sealed interface AppRoute : NavKey {
         override val routeId: String = "main"
     }
 
+    data object Environment : AppRoute {
+        override val routeId: String = "environment"
+    }
+
     data object Experimental : AppRoute {
         override val routeId: String = "experimental"
     }
@@ -216,6 +230,7 @@ private sealed interface AppRoute : NavKey {
 
     companion object {
         fun fromRouteId(id: String): AppRoute = when (id) {
+            Environment.routeId -> Environment
             Experimental.routeId -> Experimental
             Theme.routeId -> Theme
             About.routeId -> About
@@ -512,6 +527,7 @@ private fun UnlockMiFitnessApp(
                                         bottom = bottomBarPadding
                                     ),
                                     nestedScrollModifier = Modifier.nestedScroll(homeScrollBehavior.nestedScrollConnection),
+                                    isDarkTheme = isDarkTheme,
                                     connectionState = connectionState,
                                     targetAppInfo = targetAppInfo,
                                     masterEnabled = masterEnabled,
@@ -577,6 +593,7 @@ private fun UnlockMiFitnessApp(
                                     },
                                     onNavigate = { route ->
                                         val target = when (route) {
+                                            SettingsRoute.ENVIRONMENT -> AppRoute.Environment
                                             SettingsRoute.EXPERIMENTAL -> AppRoute.Experimental
                                             SettingsRoute.THEME -> AppRoute.Theme
                                             SettingsRoute.ABOUT -> AppRoute.About
@@ -609,6 +626,16 @@ private fun UnlockMiFitnessApp(
                     }
                 )
             }
+        }
+
+        entry<AppRoute.Environment>(swipeDismiss = swipeDismiss) {
+            EnvironmentInfoScreen(
+                connectionState = connectionState,
+                targetAppInfo = targetAppInfo,
+                moduleVersionDisplay = moduleVersionDisplay,
+                snackbarHostState = snackbarHostState,
+                onBack = { navController.pop() }
+            )
         }
 
         entry<AppRoute.Experimental>(swipeDismiss = swipeDismiss) {
@@ -719,6 +746,7 @@ private fun RowScope.SymbolNavigationBarItem(
 private fun HomeTabContent(
     contentPadding: PaddingValues,
     nestedScrollModifier: Modifier,
+    isDarkTheme: Boolean,
     connectionState: FrameworkConnectionState,
     targetAppInfo: TargetAppInfo?,
     masterEnabled: Boolean,
@@ -734,22 +762,33 @@ private fun HomeTabContent(
     LazyColumn(
         modifier = Modifier
             .fillMaxSize()
+            .scrollEndHaptic()
+            .overScrollVertical()
             .then(nestedScrollModifier),
         contentPadding = PaddingValues(
             start = 12.dp,
             end = 12.dp,
-            top = contentPadding.calculateTopPadding() + 8.dp,
+            top = contentPadding.calculateTopPadding() + 12.dp,
             bottom = contentPadding.calculateBottomPadding() + 24.dp
         ),
-        verticalArrangement = Arrangement.spacedBy(12.dp)
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+        overscrollEffect = null
     ) {
-        item(key = "status_and_master_card") {
-            ActivationAndMasterCard(
+        item(key = "activation_status_card") {
+            ActivationStatusCard(
+                isDarkTheme = isDarkTheme,
+                connectionState = connectionState,
+                masterEnabled = masterEnabled,
+                onOpenLSPosed = onOpenLSPosed
+            )
+        }
+
+        item(key = "master_switch_card") {
+            MasterSwitchCard(
                 connectionState = connectionState,
                 masterEnabled = masterEnabled,
                 switchEnabled = canEditSwitches,
-                onMasterCheckedChange = onMasterCheckedChange,
-                onOpenLSPosed = onOpenLSPosed
+                onMasterCheckedChange = onMasterCheckedChange
             )
         }
 
@@ -792,42 +831,35 @@ private fun HomeTabContent(
 }
 
 @Composable
-private fun ActivationAndMasterCard(
+private fun ActivationStatusCard(
+    isDarkTheme: Boolean,
     connectionState: FrameworkConnectionState,
     masterEnabled: Boolean,
-    switchEnabled: Boolean,
-    onMasterCheckedChange: (Boolean) -> Unit,
     onOpenLSPosed: () -> Unit
 ) {
     val colors = MiuixTheme.colorScheme
     val colorAnimSpec = tween<Color>(durationMillis = 320)
 
-    val containerColor by animateColorAsState(
+    val bannerBgColor by animateColorAsState(
         targetValue = when (connectionState) {
             FrameworkConnectionState.Checking -> colors.secondaryContainer
-            is FrameworkConnectionState.Connected -> colors.primaryContainer
-            FrameworkConnectionState.Disconnected -> colors.errorContainer
+            is FrameworkConnectionState.Connected ->
+                if (isDarkTheme) Color(0xFF1A3825) else Color(0xFFDFFAE4)
+            FrameworkConnectionState.Disconnected ->
+                if (isDarkTheme) Color(0xFF3D1F1F) else Color(0xFFFDE7E7)
         },
         animationSpec = colorAnimSpec,
-        label = "status_card_container"
+        label = "status_banner_bg"
     )
-    val contentColor by animateColorAsState(
+    val watermarkTint by animateColorAsState(
         targetValue = when (connectionState) {
-            FrameworkConnectionState.Checking -> colors.onSecondaryContainer
-            is FrameworkConnectionState.Connected -> colors.onPrimaryContainer
-            FrameworkConnectionState.Disconnected -> colors.onErrorContainer
+            FrameworkConnectionState.Checking -> colors.onSurfaceVariantSummary.copy(alpha = 0.22f)
+            is FrameworkConnectionState.Connected -> Color(0xFF36D167)
+            FrameworkConnectionState.Disconnected ->
+                if (isDarkTheme) Color(0xFFE05555).copy(alpha = 0.45f) else Color(0xFFE54D4D).copy(alpha = 0.36f)
         },
         animationSpec = colorAnimSpec,
-        label = "status_card_content"
-    )
-    val accentColor by animateColorAsState(
-        targetValue = when (connectionState) {
-            FrameworkConnectionState.Checking -> colors.onSurfaceVariantSummary
-            is FrameworkConnectionState.Connected -> colors.primary
-            FrameworkConnectionState.Disconnected -> colors.error
-        },
-        animationSpec = colorAnimSpec,
-        label = "status_card_accent"
+        label = "status_banner_watermark"
     )
 
     Card(
@@ -835,126 +867,189 @@ private fun ActivationAndMasterCard(
             .fillMaxWidth()
             .animateContentSize(animationSpec = tween(durationMillis = 300)),
         colors = CardDefaults.defaultColors(
-            color = containerColor,
-            contentColor = contentColor
+            color = bannerBgColor,
+            contentColor = colors.onSurface
         ),
-        insideMargin = PaddingValues(16.dp)
+        insideMargin = PaddingValues(0.dp)
     ) {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(min = 110.dp)
+                .clipToBounds()
         ) {
             Box(
                 modifier = Modifier
-                    .size(40.dp)
-                    .clip(RoundedCornerShape(12.dp))
-                    .background(accentColor.copy(alpha = 0.14f)),
-                contentAlignment = Alignment.Center
+                    .matchParentSize()
+                    .offset(27.dp, 31.dp),
+                contentAlignment = Alignment.BottomEnd
             ) {
                 AnimatedContent(
-                    targetState = connectionState,
+                    targetState = connectionState::class,
                     transitionSpec = { fadeIn(tween(260)) togetherWith fadeOut(tween(180)) },
-                    label = "status_icon_transition"
-                ) { state ->
-                    val symbol = when (state) {
-                        FrameworkConnectionState.Checking -> MiuixIcons.Symbol.Info
-                        is FrameworkConnectionState.Connected -> MiuixIcons.Symbol.AuthenticityCheck
-                        FrameworkConnectionState.Disconnected -> MiuixIcons.Symbol.Error1
-                    }
-                    val desc = when (state) {
-                        FrameworkConnectionState.Checking -> "检测中"
-                        is FrameworkConnectionState.Connected -> "模块已激活"
-                        FrameworkConnectionState.Disconnected -> "模块未激活"
+                    label = "status_watermark_icon"
+                ) { stateClass ->
+                    val watermarkVector = when (stateClass) {
+                        FrameworkConnectionState.Connected::class -> Icons.Rounded.CheckCircleOutline
+                        FrameworkConnectionState.Disconnected::class -> Icons.Rounded.ErrorOutline
+                        else -> Icons.Rounded.RoundedSchedule
                     }
                     Icon(
-                        painter = rememberSymbolPainter(symbol),
-                        contentDescription = desc,
-                        tint = accentColor,
-                        modifier = Modifier.size(22.dp)
+                        imageVector = watermarkVector,
+                        contentDescription = null,
+                        tint = watermarkTint,
+                        modifier = Modifier.size(110.dp)
                     )
                 }
             }
-            Spacer(modifier = Modifier.width(12.dp))
-            AnimatedContent(
-                targetState = connectionState,
-                transitionSpec = { fadeIn(tween(260)) togetherWith fadeOut(tween(180)) },
-                modifier = Modifier.weight(1f),
-                label = "status_title_transition"
-            ) { state ->
-                Column(modifier = Modifier.fillMaxWidth()) {
+
+            if (connectionState is FrameworkConnectionState.Connected) {
+                Box(
+                    modifier = Modifier
+                        .matchParentSize()
+                        .padding(horizontal = 16.dp, vertical = 10.dp),
+                    contentAlignment = Alignment.BottomStart
+                ) {
                     Text(
-                        text = when (state) {
+                        text = if (connectionState.remotePrefs != null) "libxposed" else "只读模式",
+                        fontSize = 16.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = colors.onSurface
+                    )
+                }
+            }
+
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 14.dp)
+            ) {
+                AnimatedContent(
+                    targetState = Pair(connectionState, masterEnabled),
+                    transitionSpec = { fadeIn(tween(260)) togetherWith fadeOut(tween(180)) },
+                    label = "status_banner_text"
+                ) { (state, enabledMaster) ->
+                    Column(modifier = Modifier.fillMaxWidth()) {
+                        val titleText = when (state) {
                             FrameworkConnectionState.Checking -> "检测中"
-                            is FrameworkConnectionState.Connected -> "模块已激活"
-                            FrameworkConnectionState.Disconnected -> "模块未激活"
-                        },
-                        style = MiuixTheme.textStyles.headline1,
-                        fontWeight = FontWeight.SemiBold,
-                        color = contentColor
-                    )
-                    Spacer(modifier = Modifier.height(2.dp))
-                    Text(
-                        text = when (state) {
-                            FrameworkConnectionState.Checking -> "正在检测 Xposed 框架连接状态…"
                             is FrameworkConnectionState.Connected ->
-                                "${state.frameworkName} ${state.frameworkVersion} · API ${state.apiVersion}"
-                            FrameworkConnectionState.Disconnected -> "尚未连接到 Xposed 框架"
-                        },
-                        style = MiuixTheme.textStyles.body2,
-                        color = contentColor.copy(alpha = 0.78f),
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
+                                if (enabledMaster || state.remotePrefs == null) "模块已激活" else "模块已激活 [已暂停]"
+                            FrameworkConnectionState.Disconnected -> "模块未激活"
+                        }
+                        Text(
+                            text = titleText,
+                            fontSize = 22.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = colors.onSurface
+                        )
+                        Spacer(modifier = Modifier.height(1.dp))
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            val subtitleText = when (state) {
+                                FrameworkConnectionState.Checking -> "正在检测 Xposed 框架连接状态…"
+                                is FrameworkConnectionState.Connected ->
+                                    "${state.frameworkName} ${state.frameworkVersion}"
+                                FrameworkConnectionState.Disconnected ->
+                                    "请在 LSPosed 中启用模块并勾选小米运动健康"
+                            }
+                            Text(
+                                text = subtitleText,
+                                fontSize = 15.sp,
+                                color = colors.onSurface.copy(alpha = 0.8f),
+                                modifier = Modifier.weight(1f, fill = false),
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            if (state is FrameworkConnectionState.Connected) {
+                                Spacer(modifier = Modifier.width(8.dp))
+                                StatusBadgeTag(
+                                    label = "API ${state.apiVersion}",
+                                    isDarkTheme = isDarkTheme
+                                )
+                            }
+                        }
+                    }
+                }
+
+                AnimatedVisibility(
+                    visible = connectionState is FrameworkConnectionState.Disconnected,
+                    enter = fadeIn(tween(240)) + expandVertically(tween(280)),
+                    exit = fadeOut(tween(180)) + shrinkVertically(tween(220))
+                ) {
+                    Column {
+                        Spacer(modifier = Modifier.height(14.dp))
+                        TextButton(
+                            text = "前往 LSPosed 激活",
+                            onClick = onOpenLSPosed,
+                            modifier = Modifier.fillMaxWidth(),
+                            colors = ButtonDefaults.textButtonColors(
+                                color = colors.error,
+                                textColor = colors.onError
+                            )
+                        )
+                    }
                 }
             }
-            Spacer(modifier = Modifier.width(12.dp))
-            Switch(
-                checked = if (connectionState is FrameworkConnectionState.Connected) masterEnabled else false,
-                onCheckedChange = onMasterCheckedChange,
-                enabled = switchEnabled
-            )
         }
+    }
+}
 
-        Spacer(modifier = Modifier.height(10.dp))
-        AnimatedContent(
-            targetState = Pair(connectionState, masterEnabled),
-            transitionSpec = { fadeIn(tween(260)) togetherWith fadeOut(tween(180)) },
-            label = "status_footnote_transition"
-        ) { (state, enabledMaster) ->
-            Text(
-                text = when (state) {
-                    FrameworkConnectionState.Checking -> "正在等待框架服务响应，请稍候。"
-                    is FrameworkConnectionState.Connected -> when {
-                        state.remotePrefs == null -> "当前框架未启用远程配置能力，模块将以默认全开模式运行。"
-                        enabledMaster -> "总开关已开启，下方已启用的功能将作用于小米运动健康。"
-                        else -> "总开关已关闭，已暂停全部拦截并恢复小米运动健康原始行为。"
-                    }
-                    FrameworkConnectionState.Disconnected ->
-                        "请在 LSPosed 管理器中启用 UnlockMiFitness，并勾选作用域「小米运动健康（${PrefsContract.TARGET_PACKAGE}）」。"
-                },
-                style = MiuixTheme.textStyles.footnote1,
-                color = contentColor.copy(alpha = 0.76f)
-            )
-        }
-
-        AnimatedVisibility(
-            visible = connectionState is FrameworkConnectionState.Disconnected,
-            enter = fadeIn(tween(240)) + expandVertically(tween(280)),
-            exit = fadeOut(tween(180)) + shrinkVertically(tween(220))
-        ) {
-            Column {
-                Spacer(modifier = Modifier.height(12.dp))
-                TextButton(
-                    text = "前往 LSPosed 激活",
-                    onClick = onOpenLSPosed,
-                    modifier = Modifier.fillMaxWidth(),
-                    colors = ButtonDefaults.textButtonColors(
-                        color = colors.error,
-                        textColor = colors.onError
-                    )
+@Composable
+private fun MasterSwitchCard(
+    connectionState: FrameworkConnectionState,
+    masterEnabled: Boolean,
+    switchEnabled: Boolean,
+    onMasterCheckedChange: (Boolean) -> Unit
+) {
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        insideMargin = PaddingValues(0.dp)
+    ) {
+        SwitchPreference(
+            checked = if (connectionState is FrameworkConnectionState.Connected) masterEnabled else false,
+            onCheckedChange = onMasterCheckedChange,
+            title = "模块总开关",
+            summary = when (connectionState) {
+                FrameworkConnectionState.Checking -> "正在等待框架服务响应…"
+                is FrameworkConnectionState.Connected -> when {
+                    connectionState.remotePrefs == null -> "当前框架未启用远程配置，默认开启全部功能"
+                    masterEnabled -> "已开启，下方已启用的功能将作用于小米运动健康"
+                    else -> "已关闭，暂停全部拦截并恢复宿主原始行为"
+                }
+                FrameworkConnectionState.Disconnected -> "激活模块后可在此一键控制所有功能"
+            },
+            startAction = {
+                MiuixItemVectorIcon(
+                    imageVector = Icons.Rounded.PowerSettingsNew,
+                    enabled = switchEnabled,
+                    contentDescription = "模块总开关"
                 )
-            }
-        }
+            },
+            enabled = switchEnabled
+        )
+    }
+}
+
+@Composable
+private fun StatusBadgeTag(
+    label: String,
+    isDarkTheme: Boolean
+) {
+    val bgColor = if (isDarkTheme) Color(0xFF315D3E) else Color(0xFFB8E8C5)
+    val fgColor = if (isDarkTheme) Color(0xFFB8E8C5) else Color(0xFF164A29)
+    Box(
+        modifier = Modifier
+            .clip(RoundedCornerShape(6.dp))
+            .background(bgColor)
+            .padding(horizontal = 6.dp, vertical = 2.dp),
+        contentAlignment = Alignment.Center
+    ) {
+        Text(
+            text = label,
+            fontSize = 12.sp,
+            fontWeight = FontWeight.SemiBold,
+            color = fgColor,
+            maxLines = 1
+        )
     }
 }
 
@@ -1044,6 +1139,11 @@ private fun TargetAppInfoCard(
     }
 }
 
+/**
+ * 复用与设置页 SwitchPreference / ArrowPreference 完全同源的 BasicComponent 骨架，
+ * 确保图标左边缘（16dp）、图标至文字间距（14dp）及右侧开关对齐在全应用范围内 100% 一致；
+ * 同时将整行点击绑定为展开技术详情 BottomSheet，右侧 Switch 独立响应开关切换。
+ */
 @Composable
 private fun FeatureListRow(
     spec: PrefsContract.FeatureToggleSpec,
@@ -1054,80 +1154,31 @@ private fun FeatureListRow(
     onCheckedChange: (Boolean) -> Unit
 ) {
     val colors = MiuixTheme.colorScheme
-    val iconTint = if (switchEnabled) colors.primary else colors.disabledOnSecondaryVariant
-    val iconBg = if (switchEnabled) {
-        colors.primary.copy(alpha = 0.1f)
-    } else {
-        colors.secondaryContainer.copy(alpha = 0.6f)
-    }
-    val titleColor = if (switchEnabled) colors.onSurface else colors.disabledOnSecondaryVariant
-    val summaryColor = if (switchEnabled) {
-        colors.onSurfaceVariantSummary
-    } else {
-        colors.disabledOnSecondaryVariant.copy(alpha = 0.75f)
-    }
-
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clickable(onClick = onRowClick)
-            .padding(start = 16.dp, end = 12.dp, top = 12.dp, bottom = 12.dp),
-        verticalAlignment = Alignment.CenterVertically
-    ) {
-        Box(
-            modifier = Modifier
-                .size(34.dp)
-                .clip(RoundedCornerShape(10.dp))
-                .background(iconBg),
-            contentAlignment = Alignment.Center
-        ) {
-            Icon(
-                painter = rememberSymbolPainter(symbol),
-                contentDescription = spec.title,
-                tint = iconTint,
-                modifier = Modifier.size(20.dp)
+    BasicComponent(
+        title = spec.title,
+        titleColor = BasicComponentDefaults.titleColor(
+            color = if (switchEnabled) colors.onBackground else colors.disabledOnSecondaryVariant
+        ),
+        summary = spec.summary,
+        summaryColor = BasicComponentDefaults.summaryColor(
+            color = if (switchEnabled) colors.onSurfaceVariantSummary else colors.disabledOnSecondaryVariant
+        ),
+        startAction = {
+            MiuixItemSymbolIcon(
+                symbol = symbol,
+                enabled = switchEnabled,
+                contentDescription = spec.title
             )
-        }
-
-        Spacer(modifier = Modifier.width(12.dp))
-
-        Column(modifier = Modifier.weight(1f)) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Text(
-                    text = spec.title,
-                    style = MiuixTheme.textStyles.headline1,
-                    fontWeight = FontWeight.Medium,
-                    color = titleColor,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f)
-                )
-                // 保持充足的开关点击热区，点击开关区域不透传触发整行的详情弹窗
-                Box(
-                    modifier = Modifier.padding(start = 8.dp),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Switch(
-                        checked = checked,
-                        onCheckedChange = onCheckedChange,
-                        enabled = switchEnabled
-                    )
-                }
-            }
-            Spacer(modifier = Modifier.height(4.dp))
-            Text(
-                text = spec.summary,
-                style = MiuixTheme.textStyles.body2,
-                color = summaryColor,
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.padding(end = 4.dp)
+        },
+        endActions = {
+            Switch(
+                checked = checked,
+                onCheckedChange = onCheckedChange,
+                enabled = switchEnabled
             )
-        }
-    }
+        },
+        onClick = onRowClick
+    )
 }
 
 @Composable
@@ -1161,20 +1212,12 @@ private fun FeatureDetailBottomSheet(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Box(
-                    modifier = Modifier
-                        .size(44.dp)
-                        .clip(RoundedCornerShape(12.dp))
-                        .background(colors.primary.copy(alpha = 0.12f)),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Icon(
-                        painter = rememberSymbolPainter(featureSymbolFor(current.key)),
-                        contentDescription = current.title,
-                        tint = colors.primary,
-                        modifier = Modifier.size(24.dp)
-                    )
-                }
+                Icon(
+                    painter = rememberSymbolPainter(featureSymbolFor(current.key)),
+                    contentDescription = current.title,
+                    tint = colors.onBackground,
+                    modifier = Modifier.size(28.dp)
+                )
                 Spacer(modifier = Modifier.width(12.dp))
                 Text(
                     text = current.title,
