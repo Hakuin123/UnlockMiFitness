@@ -91,6 +91,7 @@ import top.yukonga.miuix.kmp.icon.symbol.Link
 import top.yukonga.miuix.kmp.icon.symbol.SystemPersonalization
 import top.yukonga.miuix.kmp.icon.symbol.SystemUpdate
 import top.yukonga.miuix.kmp.icon.symbol.Theme
+import top.yukonga.miuix.kmp.icon.symbol.Update
 import top.yukonga.miuix.kmp.icon.symbol.XiaomiSmartBand
 import top.yukonga.miuix.kmp.overlay.OverlayDialog
 import top.yukonga.miuix.kmp.preference.ArrowPreference
@@ -119,6 +120,8 @@ internal fun SettingsTabContent(
     targetAppInfo: TargetAppInfo?,
     moduleVersionDisplay: String,
     uiSettings: LocalUiSettings,
+    isCheckingUpdate: Boolean,
+    onCheckUpdateNow: () -> Unit,
     onCheckUpdateChange: (Boolean) -> Unit,
     onNavigate: (SettingsRoute) -> Unit
 ) {
@@ -193,14 +196,25 @@ internal fun SettingsTabContent(
                 modifier = Modifier.fillMaxWidth(),
                 insideMargin = PaddingValues(0.dp)
             ) {
+                ArrowPreference(
+                    title = "检查更新",
+                    summary = if (isCheckingUpdate) {
+                        "正在通过 GitHub 检查新版本…"
+                    } else {
+                        "从 GitHub 获取最新 Release 版本"
+                    },
+                    startAction = {
+                        PreferenceSymbolIcon(MiuixIcons.Symbol.Update)
+                    },
+                    enabled = !isCheckingUpdate,
+                    onClick = onCheckUpdateNow
+                )
+                HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
                 SwitchPreference(
                     checked = uiSettings.checkUpdateEnabled,
                     onCheckedChange = onCheckUpdateChange,
-                    title = "检查更新",
-                    summary = "自动检查模块新版本（占位）",
-                    startAction = {
-                        PreferenceSymbolIcon(MiuixIcons.Symbol.SystemUpdate)
-                    }
+                    title = "启动时自动检查更新",
+                    summary = "每次启动模块时自动检查新版本"
                 )
             }
         }
@@ -910,7 +924,7 @@ private fun PreferenceSymbolIcon(symbol: VariableSymbol) {
     }
 }
 
-private fun openExternalUrl(context: Context, url: String): Boolean {
+internal fun openExternalUrl(context: Context, url: String): Boolean {
     val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {
         addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
     }

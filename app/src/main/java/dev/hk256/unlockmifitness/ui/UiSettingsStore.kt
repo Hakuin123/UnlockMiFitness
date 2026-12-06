@@ -20,7 +20,7 @@ enum class ThemeMode(val storageValue: Int, val label: String) {
 data class LocalUiSettings(
     val themeMode: ThemeMode = ThemeMode.SYSTEM,
     val monetEnabled: Boolean = false,
-    val checkUpdateEnabled: Boolean = false,
+    val checkUpdateEnabled: Boolean = true,
     val experimentalPlaceholderEnabled: Boolean = false
 )
 
@@ -36,7 +36,7 @@ object UiSettingsStore {
         return LocalUiSettings(
             themeMode = ThemeMode.fromStorage(sp.getInt(KEY_THEME_MODE, ThemeMode.SYSTEM.storageValue)),
             monetEnabled = sp.getBoolean(KEY_MONET_ENABLED, false),
-            checkUpdateEnabled = sp.getBoolean(KEY_CHECK_UPDATE, false),
+            checkUpdateEnabled = sp.getBoolean(KEY_CHECK_UPDATE, true),
             experimentalPlaceholderEnabled = sp.getBoolean(KEY_EXPERIMENTAL_PLACEHOLDER, false)
         )
     }

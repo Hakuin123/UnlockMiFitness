@@ -5,6 +5,9 @@
     <!-- miuix-blur 声明了 minSdk 33，代码中已按 API 33+ 守卫调用，低版本自动降级 -->
     <uses-sdk tools:overrideLibrary="top.yukonga.miuix.kmp.blur" />
 
+    <!-- 通过 GitHub API 检查模块新版本 -->
+    <uses-permission android:name="android.permission.INTERNET" />
+
     <!-- 允许在 Android 11+ 上查询并唤起小米运动健康、其应用信息页及独立版 LSPosed 管理器 -->
     <queries>
         <package android:name="com.mi.health" />

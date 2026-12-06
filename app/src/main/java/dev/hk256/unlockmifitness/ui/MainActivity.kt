@@ -43,6 +43,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -53,7 +54,9 @@ import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.PagerDefaults
 import androidx.compose.foundation.pager.PagerState
 import androidx.compose.foundation.pager.rememberPagerState
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -131,6 +134,7 @@ import top.yukonga.miuix.kmp.nav.core.navBackStackOf
 import top.yukonga.miuix.kmp.nav.core.rememberNavSystemCornerRadius
 import top.yukonga.miuix.kmp.nav.transition.NavSwipeDirection
 import top.yukonga.miuix.kmp.overlay.OverlayBottomSheet
+import top.yukonga.miuix.kmp.overlay.OverlayDialog
 import top.yukonga.miuix.kmp.symbol.VariableSymbol
 import top.yukonga.miuix.kmp.symbol.rememberSymbolPainter
 import top.yukonga.miuix.kmp.theme.MiuixTheme
@@ -337,9 +341,47 @@ private fun UnlockMiFitnessApp(
     )
 
     var targetAppInfo by remember { mutableStateOf(queryTargetAppInfo(context)) }
+    val currentVersionName = remember(context) { querySelfVersionName(context) }
     val moduleVersionDisplay = remember(context) { querySelfVersionDisplay(context) }
     val selfAppIcon = remember(context) { querySelfAppIcon(context) }
     var selectedFeature by remember { mutableStateOf<PrefsContract.FeatureToggleSpec?>(null) }
+    var isCheckingUpdate by remember { mutableStateOf(false) }
+    var availableUpdate by remember { mutableStateOf<ReleaseUpdateInfo?>(null) }
+    // 仅在每次冷启动模块时自动检查一次，避免旋转屏幕或切换深色模式重复弹窗
+    var hasAutoCheckedUpdate by rememberSaveable { mutableStateOf(false) }
+
+    val triggerUpdateCheck: (Boolean) -> Unit = { manual ->
+        if (!isCheckingUpdate) {
+            isCheckingUpdate = true
+            coroutineScope.launch {
+                try {
+                    when (val result = UpdateChecker.checkLatestRelease(currentVersionName)) {
+                        is UpdateCheckResult.UpdateAvailable -> {
+                            availableUpdate = result.release
+                        }
+                        UpdateCheckResult.UpToDate -> {
+                            if (manual) showSnackbar("当前已是最新版本")
+                        }
+                        UpdateCheckResult.NoReleaseFound -> {
+                            if (manual) showSnackbar("暂未发布任何版本")
+                        }
+                        is UpdateCheckResult.Error -> {
+                            if (manual) showSnackbar("检查更新失败：${result.message}")
+                        }
+                    }
+                } finally {
+                    isCheckingUpdate = false
+                }
+            }
+        }
+    }
+
+    LaunchedEffect(Unit) {
+        if (uiSettings.checkUpdateEnabled && !hasAutoCheckedUpdate) {
+            hasAutoCheckedUpdate = true
+            triggerUpdateCheck(false)
+        }
+    }
 
     // 从系统设置或外部返回模块界面时自动刷新小米运动健康的安装状态、版本与图标
     DisposableEffect(lifecycleOwner, context) {
@@ -527,10 +569,11 @@ private fun UnlockMiFitnessApp(
                                     targetAppInfo = targetAppInfo,
                                     moduleVersionDisplay = moduleVersionDisplay,
                                     uiSettings = uiSettings,
+                                    isCheckingUpdate = isCheckingUpdate,
+                                    onCheckUpdateNow = { triggerUpdateCheck(true) },
                                     onCheckUpdateChange = { enabled ->
                                         UiSettingsStore.saveCheckUpdateEnabled(context, enabled)
                                         onUiSettingsChange(uiSettings.copy(checkUpdateEnabled = enabled))
-                                        showSnackbar("检查更新为占位功能，敬请期待")
                                     },
                                     onNavigate = { route ->
                                         val target = when (route) {
@@ -552,6 +595,18 @@ private fun UnlockMiFitnessApp(
                 FeatureDetailBottomSheet(
                     spec = selectedFeature,
                     onDismiss = { selectedFeature = null }
+                )
+
+                UpdateReleaseDialog(
+                    release = availableUpdate,
+                    currentVersionName = currentVersionName,
+                    onDismiss = { availableUpdate = null },
+                    onDownload = { release ->
+                        availableUpdate = null
+                        if (!openExternalUrl(context, release.downloadUrl)) {
+                            showSnackbar("无法打开浏览器下载更新")
+                        }
+                    }
                 )
             }
         }
@@ -1186,6 +1241,69 @@ private fun FeatureDetailBottomSheet(
     }
 }
 
+@Composable
+private fun UpdateReleaseDialog(
+    release: ReleaseUpdateInfo?,
+    currentVersionName: String,
+    onDismiss: () -> Unit,
+    onDownload: (ReleaseUpdateInfo) -> Unit
+) {
+    val colors = MiuixTheme.colorScheme
+    val versionLine = remember(release, currentVersionName) {
+        if (release == null) {
+            null
+        } else {
+            val base = "当前版本 v$currentVersionName → ${release.tagName}"
+            if (release.publishedDate != null) "$base · ${release.publishedDate}" else base
+        }
+    }
+
+    OverlayDialog(
+        show = release != null,
+        title = release?.let { "发现新版本 ${it.title}" },
+        summary = versionLine,
+        onDismissRequest = onDismiss
+    ) {
+        val current = release ?: return@OverlayDialog
+        Column(modifier = Modifier.fillMaxWidth()) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 280.dp)
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(colors.secondaryContainer)
+                    .padding(14.dp)
+                    .verticalScroll(rememberScrollState())
+            ) {
+                Text(
+                    text = current.releaseNotes,
+                    style = MiuixTheme.textStyles.body2,
+                    color = colors.onSecondaryContainer
+                )
+            }
+
+            Spacer(modifier = Modifier.height(16.dp))
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                TextButton(
+                    text = "稍后再说",
+                    onClick = onDismiss,
+                    modifier = Modifier.weight(1f)
+                )
+                TextButton(
+                    text = "下载更新",
+                    onClick = { onDownload(current) },
+                    modifier = Modifier.weight(1f),
+                    colors = ButtonDefaults.textButtonColorsPrimary()
+                )
+            }
+        }
+    }
+}
+
 private fun featureSymbolFor(key: String): VariableSymbol {
     return when (key) {
         PrefsContract.KEY_SPORT_VLOG -> MiuixIcons.Symbol.Videography
@@ -1220,6 +1338,19 @@ private fun queryTargetAppInfo(context: Context): TargetAppInfo? {
     } catch (_: PackageManager.NameNotFoundException) {
         null
     }
+}
+
+private fun querySelfVersionName(context: Context): String {
+    return runCatching {
+        val pm = context.packageManager
+        val pkgInfo = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            pm.getPackageInfo(context.packageName, PackageManager.PackageInfoFlags.of(0))
+        } else {
+            @Suppress("DEPRECATION")
+            pm.getPackageInfo(context.packageName, 0)
+        }
+        pkgInfo.versionName ?: "0.0.0"
+    }.getOrDefault("0.0.0")
 }
 
 private fun querySelfVersionDisplay(context: Context): String {
