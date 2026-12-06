@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">UnlockMiFitness</string>
-    <string name="xposed_description">解除小米运动健康对小米手环 10 Pro 的纯软件人为品牌限制（运动 Vlog、陌生来电不提醒、全品牌日历同步、充满电通知、睡眠鼾声监测与波形）。</string>
+    <string name="xposed_description">解除 小米运动健康 对小米手环等穿戴设备的部分软件限制，在任意 Android 设备上使用原本仅限小米手机开放的穿戴联动功能</string>
 </resources>
