@@ -43,6 +43,10 @@ UnlockMiFitness 是一款面向非小米手机用户的 Xposed / LSPosed 模块�
 
 请在 [GitHub Issues](https://github.com/Hakuin123/UnlockMiFitness/issues) 提交反馈。提交问题时，建议附上模块「设置 -> 运行环境」页面的截图或文字信息（包含手机型号、系统版本、小米运动健康版本和模块版本），以便更快定位问题。
 
+## 许可证
+
+本项目采用 [GNU General Public License v3.0](./LICENSE) 进行授权。
+
 ## 免责声明
 
 - 本项目仅供个人学习与技术交流使用，与小米科技有限责任公司无任何关联。
