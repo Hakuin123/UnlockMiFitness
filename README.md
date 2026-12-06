@@ -1,4 +1,7 @@
-# UnlockMiFitness
+<div align="center">
+  <img src="docs/icon_preview.png" width="120" alt="UnlockMiFitness Logo" />
+  <h1>UnlockMiFitness</h1>
+</div>
 
 [![Release](https://img.shields.io/github/v/release/Hakuin123/UnlockMiFitness?style=for-the-badge&label=Release)](https://github.com/Hakuin123/UnlockMiFitness/releases)
 [![Downloads](https://img.shields.io/github/downloads/Hakuin123/UnlockMiFitness/total?style=for-the-badge&label=Downloads)](https://github.com/Hakuin123/UnlockMiFitness/releases)
