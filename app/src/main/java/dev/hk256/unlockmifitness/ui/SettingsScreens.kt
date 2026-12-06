@@ -32,6 +32,12 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Info
+import androidx.compose.material.icons.rounded.BugReport
+import androidx.compose.material.icons.rounded.Palette
+import androidx.compose.material.icons.rounded.Person
+import androidx.compose.material.icons.rounded.Science
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
@@ -48,6 +54,9 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.painter.Painter
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.graphics.vector.rememberVectorPainter
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.onSizeChanged
@@ -85,12 +94,7 @@ import top.yukonga.miuix.kmp.blur.rememberLayerBackdrop
 import top.yukonga.miuix.kmp.blur.textureBlur
 import top.yukonga.miuix.kmp.icon.MiuixIcons
 import top.yukonga.miuix.kmp.icon.symbol.Back
-import top.yukonga.miuix.kmp.icon.symbol.BlinkingPrompt
-import top.yukonga.miuix.kmp.icon.symbol.Info
 import top.yukonga.miuix.kmp.icon.symbol.Link
-import top.yukonga.miuix.kmp.icon.symbol.SystemPersonalization
-import top.yukonga.miuix.kmp.icon.symbol.SystemUpdate
-import top.yukonga.miuix.kmp.icon.symbol.Theme
 import top.yukonga.miuix.kmp.icon.symbol.Update
 import top.yukonga.miuix.kmp.icon.symbol.XiaomiSmartBand
 import top.yukonga.miuix.kmp.overlay.OverlayDialog
@@ -166,9 +170,8 @@ internal fun SettingsTabContent(
             ) {
                 ArrowPreference(
                     title = "实验性功能",
-                    summary = "全局伪装及其他高风险调试选项",
                     startAction = {
-                        PreferenceSymbolIcon(MiuixIcons.Symbol.BlinkingPrompt)
+                        PreferenceVectorIcon(Icons.Rounded.Science)
                     },
                     onClick = { onNavigate(SettingsRoute.EXPERIMENTAL) }
                 )
@@ -182,9 +185,8 @@ internal fun SettingsTabContent(
             ) {
                 ArrowPreference(
                     title = "主题设置",
-                    summary = "当前：${uiSettings.themeMode.label}",
                     startAction = {
-                        PreferenceSymbolIcon(MiuixIcons.Symbol.Theme)
+                        PreferenceVectorIcon(Icons.Rounded.Palette)
                     },
                     onClick = { onNavigate(SettingsRoute.THEME) }
                 )
@@ -228,7 +230,7 @@ internal fun SettingsTabContent(
                     title = "关于",
                     summary = "UnlockMiFitness $moduleVersionDisplay",
                     startAction = {
-                        PreferenceSymbolIcon(MiuixIcons.Symbol.Info)
+                        PreferenceVectorIcon(Icons.Filled.Info)
                     },
                     onClick = { onNavigate(SettingsRoute.ABOUT) }
                 )
@@ -831,9 +833,40 @@ internal fun AboutScreen(
                             colors = cardColors,
                             insideMargin = PaddingValues(0.dp),
                         ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 16.dp, vertical = 14.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                PreferenceVectorIcon(Icons.Rounded.Person)
+                                Spacer(modifier = Modifier.width(12.dp))
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = "开发者",
+                                        style = MiuixTheme.textStyles.headline1,
+                                        fontWeight = FontWeight.Medium,
+                                        color = colorScheme.onSurface
+                                    )
+                                    Spacer(modifier = Modifier.height(2.dp))
+                                    Text(
+                                        text = DEVELOPER_NAME,
+                                        style = MiuixTheme.textStyles.body2,
+                                        color = colorScheme.onSurfaceVariantSummary
+                                    )
+                                }
+                            }
+                        }
+
+                        Card(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .then(blurModifier),
+                            colors = cardColors,
+                            insideMargin = PaddingValues(0.dp),
+                        ) {
                             ArrowPreference(
                                 title = "在 GitHub 查看源码",
-                                summary = GITHUB_REPO_URL,
                                 startAction = {
                                     PreferenceSymbolIcon(MiuixIcons.Symbol.Link)
                                 },
@@ -852,29 +885,17 @@ internal fun AboutScreen(
                             colors = cardColors,
                             insideMargin = PaddingValues(0.dp),
                         ) {
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(horizontal = 16.dp, vertical = 14.dp),
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                PreferenceSymbolIcon(MiuixIcons.Symbol.SystemPersonalization)
-                                Spacer(modifier = Modifier.width(12.dp))
-                                Column(modifier = Modifier.weight(1f)) {
-                                    Text(
-                                        text = "开发者",
-                                        style = MiuixTheme.textStyles.headline1,
-                                        fontWeight = FontWeight.Medium,
-                                        color = colorScheme.onSurface
-                                    )
-                                    Spacer(modifier = Modifier.height(2.dp))
-                                    Text(
-                                        text = DEVELOPER_NAME,
-                                        style = MiuixTheme.textStyles.body2,
-                                        color = colorScheme.onSurfaceVariantSummary
-                                    )
+                            ArrowPreference(
+                                title = "反馈问题",
+                                startAction = {
+                                    PreferenceVectorIcon(Icons.Rounded.BugReport)
+                                },
+                                onClick = {
+                                    if (!openExternalUrl(context, "$GITHUB_REPO_URL/issues")) {
+                                        onShowMessage("无法打开浏览器")
+                                    }
                                 }
-                            }
+                            )
                         }
 
                         Spacer(
@@ -907,6 +928,16 @@ private fun BackNavButton(onClick: () -> Unit) {
 
 @Composable
 private fun PreferenceSymbolIcon(symbol: VariableSymbol) {
+    PreferenceIconContainer(painter = rememberSymbolPainter(symbol))
+}
+
+@Composable
+private fun PreferenceVectorIcon(imageVector: ImageVector) {
+    PreferenceIconContainer(painter = rememberVectorPainter(imageVector))
+}
+
+@Composable
+private fun PreferenceIconContainer(painter: Painter) {
     val colors = MiuixTheme.colorScheme
     Box(
         modifier = Modifier
@@ -916,7 +947,7 @@ private fun PreferenceSymbolIcon(symbol: VariableSymbol) {
         contentAlignment = Alignment.Center
     ) {
         Icon(
-            painter = rememberSymbolPainter(symbol),
+            painter = painter,
             contentDescription = null,
             tint = colors.primary,
             modifier = Modifier.size(18.dp)

@@ -70,4 +70,5 @@ dependencies {
     implementation("top.yukonga.miuix.kmp:miuix-nav:$miuixVersion")
     implementation("top.yukonga.miuix.kmp:miuix-blur:$miuixVersion")
     implementation("top.yukonga.miuix.kmp:miuix-icons-symbol:$miuixVersion")
+    implementation("androidx.compose.material:material-icons-extended:1.7.8")
 }
