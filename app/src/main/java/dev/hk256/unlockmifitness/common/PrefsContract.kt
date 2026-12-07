@@ -73,7 +73,7 @@ object PrefsContract {
         ),
         FeatureToggleSpec(
             key = KEY_SLEEP_SNORE,
-            title = "鼾声与梦话监测（实验性）",
+            title = "鼾声与梦话监测",
             summary = "健康-睡眠-右上角三点-睡眠设置-鼾声与梦话监测",
             technicalDetails = "打通 SleepTracerImpl 后台追踪初始化、MiuiFunctionComponent 及 AutoStarterImpl / BackgroundRestrictionUtil 的 MIUI 自启动与省电策略死锁校验，并放行 YRNSleepSnoreModule 与 SleepDayItemFragment 的鼾声波形渲染限制。",
             effectTiming = EffectTiming.RESTART_HOST

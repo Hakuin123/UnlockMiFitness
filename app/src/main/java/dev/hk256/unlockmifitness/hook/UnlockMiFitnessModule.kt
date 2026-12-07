@@ -443,7 +443,8 @@ class UnlockMiFitnessModule() : XposedModule() {
                 }
         }
 
-        // v3.62.0 睡眠设置页由 React Native 渲染，JS 侧依赖 CommonBridgeModule.getConstants() 中的 IsMiui / isXiaomi 展示鼾声监测入口
+        // v3.62.0 睡眠设置页由 React Native 渲染，JS 侧依赖 CommonBridgeModule.getConstants() 中的 IsMiui / isXiaomi，
+        // 以及 RNDeviceModule 的 brand / getSystemManufacturerSync()（供 isXiaomiPhone() 判断）展示鼾声监测入口
         hookSafely("A5:CommonBridgeModule.getConstants") {
             val bridgeClass = Class.forName(
                 "com.xiaomi.wearable.yrn.modules.CommonBridgeModule",
@@ -463,6 +464,52 @@ class UnlockMiFitnessModule() : XposedModule() {
                         map["isXiaomi"] = true
                     }
                     result
+                }
+        }
+
+        hookSafely("A5:RNDeviceModule.getConstants") {
+            val rnDeviceClass = Class.forName(
+                "com.learnium.RNDeviceInfo.RNDeviceModule",
+                false,
+                classLoader
+            )
+            val getConstantsMethod = rnDeviceClass.getDeclaredMethod("getConstants")
+            hook(getConstantsMethod)
+                .setId("a5_rn_device_constants")
+                .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                .intercept { chain ->
+                    val result = chain.proceed()
+                    if (isFeatureEnabled(PrefsContract.KEY_SLEEP_SNORE) && result is MutableMap<*, *>) {
+                        @Suppress("UNCHECKED_CAST")
+                        val map = result as MutableMap<String, Any?>
+                        val brand = map["brand"] as? String
+                        if (brand == null || !brand.contains("xiaomi", ignoreCase = true)) {
+                            map["brand"] = "Xiaomi"
+                        }
+                    }
+                    result
+                }
+        }
+
+        hookSafely("A5:RNDeviceModule.getSystemManufacturerSync") {
+            val rnDeviceClass = Class.forName(
+                "com.learnium.RNDeviceInfo.RNDeviceModule",
+                false,
+                classLoader
+            )
+            val getManufacturerMethod = rnDeviceClass.getDeclaredMethod("getSystemManufacturerSync")
+            hook(getManufacturerMethod)
+                .setId("a5_rn_device_manufacturer")
+                .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                .intercept { chain ->
+                    val manufacturer = chain.proceed() as? String
+                    if (isFeatureEnabled(PrefsContract.KEY_SLEEP_SNORE) &&
+                        (manufacturer == null || !manufacturer.contains("xiaomi", ignoreCase = true))
+                    ) {
+                        "Xiaomi"
+                    } else {
+                        manufacturer
+                    }
                 }
         }
 
@@ -606,7 +653,7 @@ class UnlockMiFitnessModule() : XposedModule() {
     }
 
     /**
-     * B2：勿扰模式双向同步（实验性）
+     * B2：勿扰模式双向同步
      *
      * 宿主新版规则级勿扰同步（ZenModeSyncHelper，能力位 1048576）原本通过反射 HyperOS 私有类
      * android.app.ExtraNotificationManager 与私有广播 miui.intent.action.ZEN_RULE_CHANGED 实现。
