@@ -33,7 +33,10 @@ internal object UpdateChecker {
     private const val CONNECT_TIMEOUT_MS = 10_000
     private const val READ_TIMEOUT_MS = 10_000
 
-    suspend fun checkLatestRelease(currentVersionName: String): UpdateCheckResult =
+    suspend fun checkLatestRelease(
+        currentVersionCode: Long,
+        currentVersionName: String
+    ): UpdateCheckResult =
         withContext(Dispatchers.IO) {
             var connection: HttpURLConnection? = null
             try {
@@ -49,7 +52,7 @@ internal object UpdateChecker {
                 when (responseCode) {
                     HttpURLConnection.HTTP_OK -> {
                         val body = connection.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
-                        parseReleaseResponse(body, currentVersionName)
+                        parseReleaseResponse(body, currentVersionCode, currentVersionName)
                     }
                     HttpURLConnection.HTTP_NOT_FOUND -> UpdateCheckResult.NoReleaseFound
                     HttpURLConnection.HTTP_FORBIDDEN -> {
@@ -71,14 +74,23 @@ internal object UpdateChecker {
             }
         }
 
-    private fun parseReleaseResponse(jsonText: String, currentVersionName: String): UpdateCheckResult {
+    private fun parseReleaseResponse(
+        jsonText: String,
+        currentVersionCode: Long,
+        currentVersionName: String
+    ): UpdateCheckResult {
         val json = JSONObject(jsonText)
         val tagName = json.optString("tag_name").trim()
         if (tagName.isEmpty()) {
             return UpdateCheckResult.NoReleaseFound
         }
 
-        if (!isNewerVersion(remoteVersion = tagName, currentVersion = currentVersionName)) {
+        if (!isNewerVersion(
+                remoteTag = tagName,
+                currentVersionCode = currentVersionCode,
+                currentVersionName = currentVersionName
+            )
+        ) {
             return UpdateCheckResult.UpToDate
         }
 
@@ -120,9 +132,26 @@ internal object UpdateChecker {
     }
 
     /**
-     * 按语义化版本比较远端版本是否高于当前版本，避免字符串直接判等导致本地开发版高于线上版时误报更新。
+     * 优先根据 `<versionCode>-<versionName>`（或纯数字 tag）中的 `versionCode` 直接判断是否有更新，
+     * 不参与 `versionName` 比较；仅当远端 tag 不含数字 `versionCode` 时才回退为语义化版本比较。
      */
-    internal fun isNewerVersion(remoteVersion: String, currentVersion: String): Boolean {
+    internal fun isNewerVersion(
+        remoteTag: String,
+        currentVersionCode: Long,
+        currentVersionName: String
+    ): Boolean {
+        val parsedTag = parseReleaseTag(remoteTag)
+        val remoteCode = parsedTag.versionCode
+        if (remoteCode != null && currentVersionCode > 0L) {
+            return remoteCode > currentVersionCode
+        }
+        return isNewerSemver(
+            remoteVersion = parsedTag.versionName,
+            currentVersion = currentVersionName
+        )
+    }
+
+    private fun isNewerSemver(remoteVersion: String, currentVersion: String): Boolean {
         val remote = parseVersion(remoteVersion)
         val current = parseVersion(currentVersion)
 
@@ -141,6 +170,30 @@ internal object UpdateChecker {
                 remote.preRelease.compareTo(current.preRelease, ignoreCase = true) > 0
             else -> false
         }
+    }
+
+    private data class ParsedReleaseTag(
+        val versionCode: Long?,
+        val versionName: String
+    )
+
+    private fun parseReleaseTag(rawTag: String): ParsedReleaseTag {
+        val trimmed = rawTag.trim()
+        if (trimmed.isNotEmpty() && trimmed.all { it.isDigit() }) {
+            trimmed.toLongOrNull()?.let { code ->
+                return ParsedReleaseTag(versionCode = code, versionName = trimmed)
+            }
+        }
+        val dashIndex = trimmed.indexOf('-')
+        if (dashIndex > 0) {
+            val prefix = trimmed.substring(0, dashIndex)
+            val remainder = trimmed.substring(dashIndex + 1).trim()
+            val code = if (prefix.all { it.isDigit() }) prefix.toLongOrNull() else null
+            if (code != null && remainder.isNotEmpty()) {
+                return ParsedReleaseTag(versionCode = code, versionName = remainder)
+            }
+        }
+        return ParsedReleaseTag(versionCode = null, versionName = trimmed)
     }
 
     private data class ParsedVersion(

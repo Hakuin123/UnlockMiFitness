@@ -365,8 +365,8 @@ private fun UnlockMiFitnessApp(
     )
 
     var targetAppInfo by remember { mutableStateOf(queryTargetAppInfo(context)) }
-    val currentVersionName = remember(context) { querySelfVersionName(context) }
-    val moduleVersionDisplay = remember(context) { querySelfVersionDisplay(context) }
+    val selfVersionInfo = remember(context) { querySelfVersionInfo(context) }
+    val moduleVersionDisplay = selfVersionInfo.displayText
     val selfAppIcon = remember(context) { querySelfAppIcon(context) }
     var selectedFeature by remember { mutableStateOf<PrefsContract.FeatureToggleSpec?>(null) }
     var isCheckingUpdate by remember { mutableStateOf(false) }
@@ -379,7 +379,10 @@ private fun UnlockMiFitnessApp(
             isCheckingUpdate = true
             coroutineScope.launch {
                 try {
-                    when (val result = UpdateChecker.checkLatestRelease(currentVersionName)) {
+                    when (val result = UpdateChecker.checkLatestRelease(
+                        currentVersionCode = selfVersionInfo.versionCode,
+                        currentVersionName = selfVersionInfo.versionName
+                    )) {
                         is UpdateCheckResult.UpdateAvailable -> {
                             availableUpdate = result.release
                         }
@@ -625,7 +628,7 @@ private fun UnlockMiFitnessApp(
 
                 UpdateReleaseDialog(
                     release = availableUpdate,
-                    currentVersionName = currentVersionName,
+                    currentVersionDisplay = moduleVersionDisplay,
                     onDismiss = { availableUpdate = null },
                     onDownload = { release ->
                         availableUpdate = null
@@ -1322,16 +1325,16 @@ private fun FeatureDetailBottomSheet(
 @Composable
 private fun UpdateReleaseDialog(
     release: ReleaseUpdateInfo?,
-    currentVersionName: String,
+    currentVersionDisplay: String,
     onDismiss: () -> Unit,
     onDownload: (ReleaseUpdateInfo) -> Unit
 ) {
     val colors = MiuixTheme.colorScheme
-    val versionLine = remember(release, currentVersionName) {
+    val versionLine = remember(release, currentVersionDisplay) {
         if (release == null) {
             null
         } else {
-            val base = "当前版本 v$currentVersionName → ${release.tagName}"
+            val base = "当前版本 $currentVersionDisplay → ${release.tagName}"
             if (release.publishedDate != null) "$base · ${release.publishedDate}" else base
         }
     }
@@ -1422,20 +1425,13 @@ private fun queryTargetAppInfo(context: Context): TargetAppInfo? {
     }
 }
 
-private fun querySelfVersionName(context: Context): String {
-    return runCatching {
-        val pm = context.packageManager
-        val pkgInfo = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            pm.getPackageInfo(context.packageName, PackageManager.PackageInfoFlags.of(0))
-        } else {
-            @Suppress("DEPRECATION")
-            pm.getPackageInfo(context.packageName, 0)
-        }
-        pkgInfo.versionName ?: "0.0.0"
-    }.getOrDefault("0.0.0")
-}
+private data class SelfVersionInfo(
+    val versionCode: Long,
+    val versionName: String,
+    val displayText: String
+)
 
-private fun querySelfVersionDisplay(context: Context): String {
+private fun querySelfVersionInfo(context: Context): SelfVersionInfo {
     return runCatching {
         val pm = context.packageManager
         val pkgInfo = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -1444,8 +1440,20 @@ private fun querySelfVersionDisplay(context: Context): String {
             @Suppress("DEPRECATION")
             pm.getPackageInfo(context.packageName, 0)
         }
-        "v${pkgInfo.versionName ?: "未知"} (${pkgInfo.longVersionCode})"
-    }.getOrDefault("未知版本")
+        val versionName = pkgInfo.versionName ?: "0.0.0"
+        val versionCode = pkgInfo.longVersionCode
+        SelfVersionInfo(
+            versionCode = versionCode,
+            versionName = versionName,
+            displayText = "v${pkgInfo.versionName ?: "未知"} ($versionCode)"
+        )
+    }.getOrDefault(
+        SelfVersionInfo(
+            versionCode = 0L,
+            versionName = "0.0.0",
+            displayText = "未知版本"
+        )
+    )
 }
 
 private fun querySelfAppIcon(context: Context): ImageBitmap? {
