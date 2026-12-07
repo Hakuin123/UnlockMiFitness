@@ -17,6 +17,7 @@ object PrefsContract {
     const val KEY_ZEN_MODE_SYNC = "enable_zen_mode_sync"
 
     // 应用净化功能开关
+    const val KEY_HIDE_SPLASH_AD = "purify_hide_splash_ad"
     const val KEY_HIDE_HOME_BANNER = "purify_hide_home_banner"
     const val KEY_HIDE_DEVICE_BANNER = "purify_hide_device_banner"
     const val KEY_HIDE_KEEP_ALIVE_RED_DOT = "purify_hide_keep_alive_red_dot"
@@ -88,6 +89,13 @@ object PrefsContract {
     )
 
     val PURIFY_SPECS: List<FeatureToggleSpec> = listOf(
+        FeatureToggleSpec(
+            key = KEY_HIDE_SPLASH_AD,
+            title = "屏蔽开屏广告",
+            summary = "跳过启动时的全屏开屏广告，直接进入首页",
+            technicalDetails = "拦截 SplashAdPreference.checkShowSplashAdEnable 恒返回 false 以跳过 SplashAdActivity 并保留正常页面跳转；同时拦截 SplashAdImpl.checkRefreshSplashInfo 避免后台静默拉取配置与下载广告素材。",
+            effectTiming = EffectTiming.RESTART_HOST
+        ),
         FeatureToggleSpec(
             key = KEY_HIDE_HOME_BANNER,
             title = "隐藏首页底部广告",

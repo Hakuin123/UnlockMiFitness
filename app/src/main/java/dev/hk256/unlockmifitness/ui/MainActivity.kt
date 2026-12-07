@@ -1393,6 +1393,7 @@ private fun featureSymbolFor(key: String): VariableSymbol {
         PrefsContract.KEY_BATTERY_FULL_NOTIFY -> MiuixIcons.Symbol.BatteryNew100Charging
         PrefsContract.KEY_SLEEP_SNORE -> MiuixIcons.Symbol.Sleep
         PrefsContract.KEY_ZEN_MODE_SYNC -> MiuixIcons.Symbol.NotificationMuted
+        PrefsContract.KEY_HIDE_SPLASH_AD -> MiuixIcons.Symbol.Hide
         PrefsContract.KEY_HIDE_HOME_BANNER -> MiuixIcons.Symbol.Hide
         PrefsContract.KEY_HIDE_DEVICE_BANNER -> MiuixIcons.Symbol.Blocklist
         PrefsContract.KEY_HIDE_KEEP_ALIVE_RED_DOT -> MiuixIcons.Symbol.Link

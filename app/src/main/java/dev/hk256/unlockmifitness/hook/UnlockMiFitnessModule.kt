@@ -831,13 +831,86 @@ class UnlockMiFitnessModule() : XposedModule() {
     }
 
     /**
-     * P1-P4：应用净化（首页底部广告、设备页广告、防断连保护红点、表盘市场红点）
+     * P0-P4：应用净化（开屏广告、首页底部广告、设备页广告、防断连保护红点、表盘市场红点）
      */
     private fun installPurifyHooks(classLoader: ClassLoader) {
+        installSplashAdPurifyHooks(classLoader)
         installRnNetworkPurifyHook(classLoader)
         installNativeBannerPurifyHooks(classLoader)
         installKeepAliveRedDotPurifyHooks(classLoader)
         installDialMarketRedDotPurifyHooks(classLoader)
+    }
+
+    /**
+     * 屏蔽启动开屏广告（SplashAdActivity）并跳过后台广告配置与素材预下载。
+     * 在 SplashActivity 决定跳转目标前直接使 checkShowSplashAdEnable() 返回 false，
+     * 既可零闪烁直达主界面，又完整保留 bindNew 等正常路由参数。
+     */
+    private fun installSplashAdPurifyHooks(classLoader: ClassLoader) {
+        hookSafely("Purify:SplashAdPreference.checkShowSplashAdEnable") {
+            runCatching {
+                val startNextLambda = Class.forName(
+                    "com.xiaomi.fitness.login.SplashActivity\$startNextActivity\$1",
+                    false,
+                    classLoader
+                )
+                deoptimize(startNextLambda.getDeclaredMethod("invokeSuspend", Any::class.java))
+            }
+            val prefClass = Class.forName(
+                "com.xiaomi.fitness.login.ad.SplashAdPreference",
+                false,
+                classLoader
+            )
+            val checkShowMethod = prefClass.getDeclaredMethod("checkShowSplashAdEnable")
+            hook(checkShowMethod)
+                .setId("purify_splash_ad_check_show")
+                .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                .intercept { chain ->
+                    if (isFeatureEnabled(PrefsContract.KEY_HIDE_SPLASH_AD)) {
+                        false
+                    } else {
+                        chain.proceed()
+                    }
+                }
+        }
+
+        hookSafely("Purify:SplashAdImpl.checkRefreshSplashInfo") {
+            runCatching {
+                val init1Lambda = Class.forName(
+                    "com.xiaomi.fitness.login.ad.SplashComponent\$initSplash\$1\$1",
+                    false,
+                    classLoader
+                )
+                deoptimize(init1Lambda.getDeclaredMethod("invokeSuspend", Any::class.java))
+            }
+            runCatching {
+                val init2Lambda = Class.forName(
+                    "com.xiaomi.fitness.login.ad.SplashComponent\$initSplash\$2\$1",
+                    false,
+                    classLoader
+                )
+                deoptimize(init2Lambda.getDeclaredMethod("invokeSuspend", Any::class.java))
+            }
+            val implClass = Class.forName(
+                "com.xiaomi.fitness.login.ad.SplashAdImpl",
+                false,
+                classLoader
+            )
+            val checkRefreshMethod = implClass.getDeclaredMethod(
+                "checkRefreshSplashInfo",
+                Boolean::class.javaPrimitiveType
+            )
+            hook(checkRefreshMethod)
+                .setId("purify_splash_ad_check_refresh")
+                .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                .intercept { chain ->
+                    if (isFeatureEnabled(PrefsContract.KEY_HIDE_SPLASH_AD)) {
+                        false
+                    } else {
+                        chain.proceed()
+                    }
+                }
+        }
     }
 
     /**
