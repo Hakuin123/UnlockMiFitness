@@ -3,6 +3,14 @@ plugins {
     id("org.jetbrains.kotlin.plugin.compose")
 }
 
+// 用当前分支提交数自动生成递增 versionCode；无法读取 Git 历史时中断构建
+val gitCommitCount: Int = providers.exec {
+    commandLine("git", "rev-list", "--count", "HEAD")
+}.standardOutput.asText.map { output ->
+    output.trim().toIntOrNull()
+        ?: throw GradleException("无法从 git rev-list --count HEAD 解析有效的 versionCode: '$output'")
+}.get()
+
 android {
     namespace = "dev.hk256.unlockmifitness"
     // libxposed:service:102.0.0 与 miuix 0.9.5-rc04 传递依赖的 Compose 1.13.0 要求 compileSdk 至少 37.2
@@ -16,7 +24,7 @@ android {
         applicationId = "dev.hk256.unlockmifitness"
         minSdk = 28
         targetSdk = 35
-        versionCode = 10
+        versionCode = gitCommitCount
         versionName = "1.0.0"
     }
 
