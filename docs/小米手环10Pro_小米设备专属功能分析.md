@@ -65,7 +65,7 @@
 
 ### 附：仅影响手机端自身体验（与手环硬件无关）的小米限制项
 
-- **手机摄像头 / 屏下指纹测心率**：[`HeartrateMeasurerImpl.java`](jadx_out/sources/com/xiaomi/fitness/heartrate/HeartrateMeasurerImpl.java#L135-L140)（要求 `RomUtils.INSTANCE.isMiui()`）。
+- **手机屏下指纹测心率（及旧版原生心率页测心率入口）**：[`FingerprintDetectManager.java`](jadx_out/sources/com/xiaomi/fitness/heartrate/finger/FingerprintDetectManager.java#L163-L179) 依赖 MIUI 私有指纹硬件接口与系统属性；旧版原生心率页 [`HrmDayWeekMonthFragment.java`](jadx_out/sources/com/xiaomi/fitness/health/hrm/HrmDayWeekMonthFragment.java#L1225) 调用 [`HeartrateMeasurerImpl.isEnableDetect()`](jadx_out/sources/com/xiaomi/fitness/heartrate/HeartrateMeasurerImpl.java#L135-L140) 仍要求 `RomUtils.INSTANCE.isMiui()`（当前默认运行的 RN 心率页已放开摄像头测心率，见下文第三节）。
 - **手机传感器协处理器计步、步态分析与 AI 运动场景感知**：[`PhoneStepsProviderImpl.java`](jadx_out/sources/com/xiaomi/fitness/steps/PhoneStepsProviderImpl.java#L40)、[`PhoneGaitProviderImpl.java`](jadx_out/sources/com/xiaomi/fitness/gait/PhoneGaitProviderImpl.java#L37)、[`MotionRecognizerImpl.java`](jadx_out/sources/com/xiaomi/fitness/motion/recognition/MotionRecognizerImpl.java#L56-L58)。
 - **户外跑步配速联动小米音乐（BPM 歌单）**：[`SportMusicManager.java`](jadx_out/sources/com/xiaomi/fitness/sport_manager/music/SportMusicManager.java#L346-L349)（要求 `isXiaomi()` 且安装 `com.miui.player`）。
 - **环境音识别无障碍推送（婴儿哭声 / 门铃告警上腕）**：[`NotificationManagerImpl.java`](jadx_out/sources/com/xiaomi/fitness/notify/notification/NotificationManagerImpl.java#L157-L166)（依赖小米无障碍 `com.miui.accessibility`）。
@@ -82,6 +82,7 @@
 | **NFC 公交卡与门禁卡模拟** | **非小米 Android 手机可用**。开卡、充值与门禁模拟均内置于 App 的 `tsmclient` 模块中，不依赖小米钱包系统服务。 | [`NfcModule.java`](jadx_out/sources/com/xiaomi/fitness/nfc/di/NfcModule.java#L24) |
 | **早晚简报通知** | **非小米 Android 手机可用**。仅校验手环固件 `DEVICE_CAPABILITY_SUPPORT_BRIEFING_NOTIFICATION` 能力位。 | [`FeatureItemModule.java`](jadx_out/sources/com/xiaomi/fitness/devicesettings/di/FeatureItemModule.java#L1081-L1084) |
 | **健康监测（含睡眠 HRV）与独立 GNSS 运动** | **全平台可用**。全部健康传感器、心率广播、150+ 运动模式、常规表盘市场均无手机品牌限制。 | [`FeatureItemModule.java`](jadx_out/sources/com/xiaomi/fitness/devicesettings/di/FeatureItemModule.java#L1336-L1581) |
+| **手机摄像头测心率** | **非小米 Android 手机可用（国内地区）**。v3.62.0 默认运行的 RN 心率页（`assets/builtin_bundles_skytree/health.zip` 中的 `PhoneMeasureCard`）仅校验 Android 平台与 `REGION_CN`，点击后经 `heart_rate_detection` 路由直接拉起 `CameraDetectActivity`，跳过 `HeartrateMeasurerImpl.isEnableDetect()` 的 `isMiui()` 校验。 | [`IntentHelper.java`](jadx_out/sources/com/mi/health/router/business/IntentHelper.java#L202-L214)<br>[`CameraDetectActivity.java`](jadx_out/sources/com/xiaomi/fitness/heartrate/ui/CameraDetectActivity.java) |
 
 ---
 
