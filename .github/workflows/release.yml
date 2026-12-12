@@ -11,6 +11,11 @@ on:
         description: '是否标记为预发布版（Pre-release）'
         type: boolean
         default: false
+      prerelease_suffix:
+        description: '预发布版后缀（如 beta.1、rc.1；填写后自动开启预发布，仅勾选预发布而留空时自动附加 pre.<短哈希>）'
+        type: string
+        required: false
+        default: ''
       release_notes:
         description: '自定义更新日志（留空则由 GitHub 自动生成）'
         type: string
@@ -59,9 +64,31 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           INPUT_PRERELEASE: ${{ inputs.prerelease }}
+          INPUT_PRERELEASE_SUFFIX: ${{ inputs.prerelease_suffix }}
         run: |
           chmod +x ./gradlew
-          VERSION_OUTPUT=$(./gradlew :app:printVersionInfo -q)
+
+          GRADLE_VERSION_ARG=""
+          if [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ]; then
+            RAW_SUFFIX=$(printf '%s' "${INPUT_PRERELEASE_SUFFIX}" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
+            CLEAN_SUFFIX="${RAW_SUFFIX#-}"
+            if [ -n "$RAW_SUFFIX" ]; then
+              if [[ -z "$CLEAN_SUFFIX" || ! "$CLEAN_SUFFIX" =~ ^[0-9A-Za-z][0-9A-Za-z._-]*$ ]]; then
+                echo "::error::预发布后缀 '${RAW_SUFFIX}' 格式无效，请以字母或数字开头，仅使用字母、数字、点号(.)、连字符(-)或下划线(_)，例如 beta.1 或 rc.1。"
+                exit 1
+              fi
+              GRADLE_VERSION_ARG="-PversionSuffix=${CLEAN_SUFFIX}"
+            elif [ "${INPUT_PRERELEASE}" = "true" ]; then
+              SHORT_SHA=$(git rev-parse --short=7 HEAD)
+              GRADLE_VERSION_ARG="-PdefaultPrereleaseSuffix=pre.${SHORT_SHA}"
+            fi
+          fi
+
+          if [ -n "$GRADLE_VERSION_ARG" ]; then
+            VERSION_OUTPUT=$(./gradlew :app:printVersionInfo -q "$GRADLE_VERSION_ARG")
+          else
+            VERSION_OUTPUT=$(./gradlew :app:printVersionInfo -q)
+          fi
           VERSION_CODE=$(echo "$VERSION_OUTPUT" | grep '^VERSION_CODE=' | cut -d'=' -f2)
           VERSION_NAME=$(echo "$VERSION_OUTPUT" | grep '^VERSION_NAME=' | cut -d'=' -f2)
 
@@ -75,22 +102,26 @@ jobs:
           if [ "${GITHUB_EVENT_NAME}" = "push" ]; then
             RELEASE_TAG="${GITHUB_REF_NAME}"
             if [ "$RELEASE_TAG" != "$EXPECTED_TAG" ]; then
-              echo "::error::推送的 Tag (${RELEASE_TAG}) 与当前提交计算出的版本 (${EXPECTED_TAG}) 不一致，请先核对 app/build.gradle.kts 中的 versionName 与提交数。"
+              echo "::error::推送的 Tag (${RELEASE_TAG}) 与当前提交计算出的版本 (${EXPECTED_TAG}) 不一致，请先核对 app/build.gradle.kts 中的 baseVersionName 与提交数。"
               exit 1
-            fi
-            # 版本名含连字符（如 1.0.2-beta.1）时自动识别为预发布版
-            if [[ "$VERSION_NAME" == *-* ]]; then
-              IS_PRERELEASE="true"
-            else
-              IS_PRERELEASE="false"
             fi
           else
             RELEASE_TAG="$EXPECTED_TAG"
+            if ! git check-ref-format "refs/tags/${RELEASE_TAG}"; then
+              echo "::error::生成的 Tag 名称 '${RELEASE_TAG}' 不符合 Git 引用命名规范，请检查预发布后缀格式。"
+              exit 1
+            fi
             if git rev-parse -q --verify "refs/tags/${RELEASE_TAG}" >/dev/null; then
               echo "::error::Tag ${RELEASE_TAG} 已存在，请勿重复发版。"
               exit 1
             fi
-            IS_PRERELEASE="${INPUT_PRERELEASE:-false}"
+          fi
+
+          # 版本名含连字符（如 1.0.2-beta.1 或 1.0.1-pre.e0eba2d）或显式勾选预发布时统一标记为 Pre-release
+          if [ "${INPUT_PRERELEASE}" = "true" ] || [[ "$VERSION_NAME" == *-* ]]; then
+            IS_PRERELEASE="true"
+          else
+            IS_PRERELEASE="false"
           fi
 
           # 预检同名 GitHub Release（含网页端手动点击 Publish release 或同名草稿），避免编译完成后发布报 422 冲突
@@ -102,6 +133,7 @@ jobs:
           {
             echo "version_code=${VERSION_CODE}"
             echo "version_name=${VERSION_NAME}"
+            echo "gradle_version_arg=${GRADLE_VERSION_ARG}"
             echo "release_tag=${RELEASE_TAG}"
             echo "is_prerelease=${IS_PRERELEASE}"
           } >> "$GITHUB_OUTPUT"
@@ -140,11 +172,17 @@ jobs:
 
       - name: Build release APK
         env:
+          GRADLE_VERSION_ARG: ${{ steps.version.outputs.gradle_version_arg }}
           SIGNING_STORE_FILE: ${{ steps.signing.outputs.keystore_path }}
           SIGNING_STORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
           SIGNING_KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
           SIGNING_KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
-        run: ./gradlew :app:assembleRelease -PrequireReleaseSigning=true --stacktrace
+        run: |
+          GRADLE_ARGS=(:app:assembleRelease -PrequireReleaseSigning=true --stacktrace)
+          if [ -n "$GRADLE_VERSION_ARG" ]; then
+            GRADLE_ARGS+=("$GRADLE_VERSION_ARG")
+          fi
+          ./gradlew "${GRADLE_ARGS[@]}"
 
       - name: Prepare release assets
         id: assets

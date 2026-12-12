@@ -11,8 +11,22 @@ val gitCommitCount: Int = providers.exec {
         ?: throw GradleException("无法从 git rev-list --count HEAD 解析有效的 versionCode: '$output'")
 }.get()
 
-// 集中维护版本名，供 defaultConfig 与 CI 版本输出任务共享
-val appVersionName = "1.0.1"
+// 集中维护基础版本名；CI 预发布构建可通过 -PversionSuffix 动态注入后缀，无需为测试包额外提交代码
+val baseVersionName = "1.0.1"
+val versionSuffix = providers.gradleProperty("versionSuffix").orNull
+    ?.trim()
+    ?.removePrefix("-")
+    ?.takeIf { it.isNotEmpty() }
+val defaultPrereleaseSuffix = providers.gradleProperty("defaultPrereleaseSuffix").orNull
+    ?.trim()
+    ?.removePrefix("-")
+    ?.takeIf { it.isNotEmpty() }
+val appVersionName = when {
+    versionSuffix != null -> if (baseVersionName.contains('-')) "$baseVersionName.$versionSuffix" else "$baseVersionName-$versionSuffix"
+    // 仅当基础版本名未自带预发布标识时才补齐默认短哈希后缀，避免对已声明的 1.0.2-beta.1 重复追加
+    defaultPrereleaseSuffix != null && !baseVersionName.contains('-') -> "$baseVersionName-$defaultPrereleaseSuffix"
+    else -> baseVersionName
+}
 
 // 从环境变量读取正式签名信息（使用 Provider 以兼容 Gradle Configuration Cache）
 val rawStoreFile = providers.environmentVariable("SIGNING_STORE_FILE").orNull
