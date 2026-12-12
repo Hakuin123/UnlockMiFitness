@@ -11,6 +11,46 @@ val gitCommitCount: Int = providers.exec {
         ?: throw GradleException("无法从 git rev-list --count HEAD 解析有效的 versionCode: '$output'")
 }.get()
 
+// 集中维护版本名，供 defaultConfig 与 CI 版本输出任务共享
+val appVersionName = "1.0.1"
+
+// 从环境变量读取正式签名信息（使用 Provider 以兼容 Gradle Configuration Cache）
+val rawStoreFile = providers.environmentVariable("SIGNING_STORE_FILE").orNull
+val rawStorePassword = providers.environmentVariable("SIGNING_STORE_PASSWORD").orNull
+val rawKeyAlias = providers.environmentVariable("SIGNING_KEY_ALIAS").orNull
+val rawKeyPassword = providers.environmentVariable("SIGNING_KEY_PASSWORD").orNull
+val requireReleaseSigning = providers.gradleProperty("requireReleaseSigning").orNull.toBoolean()
+val hasAnySigningEnv = listOf(rawStoreFile, rawStorePassword, rawKeyAlias, rawKeyPassword).any { it != null }
+
+val releaseStoreFile = rawStoreFile?.trim()?.takeIf { it.isNotEmpty() }?.let { path ->
+    // 兼容从仓库根目录或 :app 模块目录传入相对路径
+    file(path).takeIf { it.isFile } ?: rootProject.file(path)
+}
+val releaseStorePassword = rawStorePassword?.takeIf { it.isNotBlank() }
+val releaseKeyAlias = rawKeyAlias?.trim()?.takeIf { it.isNotEmpty() }
+val releaseKeyPassword = rawKeyPassword?.takeIf { it.isNotBlank() }
+
+// 显式要求正式签名或传入任一签名变量时，若缺项或证书路径无效则立即报错，避免静默退回 debug 签名
+if (requireReleaseSigning || hasAnySigningEnv) {
+    val store = releaseStoreFile
+    if (store == null ||
+        releaseStorePassword == null ||
+        releaseKeyAlias == null ||
+        releaseKeyPassword == null
+    ) {
+        throw GradleException(
+            "正式签名配置不完整：请确保 SIGNING_STORE_FILE、SIGNING_STORE_PASSWORD、SIGNING_KEY_ALIAS、SIGNING_KEY_PASSWORD 均已配置且非空"
+        )
+    }
+    if (!store.isFile) {
+        throw GradleException("未找到 SIGNING_STORE_FILE 指定的签名证书文件: ${store.absolutePath}")
+    }
+}
+val hasReleaseSigning = releaseStoreFile != null &&
+    releaseStorePassword != null &&
+    releaseKeyAlias != null &&
+    releaseKeyPassword != null
+
 android {
     namespace = "dev.hk256.unlockmifitness"
     // libxposed:service:102.0.0 与 miuix 0.9.5-rc04 传递依赖的 Compose 1.13.0 要求 compileSdk 至少 37.2
@@ -25,7 +65,18 @@ android {
         minSdk = 28
         targetSdk = 35
         versionCode = gitCommitCount
-        versionName = "1.0.1"
+        versionName = appVersionName
+    }
+
+    signingConfigs {
+        if (hasReleaseSigning) {
+            create("release") {
+                storeFile = releaseStoreFile
+                storePassword = releaseStorePassword
+                keyAlias = releaseKeyAlias
+                keyPassword = releaseKeyPassword
+            }
+        }
     }
 
     buildTypes {
@@ -36,8 +87,12 @@ android {
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
             )
-            // 暂用 debug 签名保证 Release 产物可直接安装验证 R8 混淆后的 Hook 行为
-            signingConfig = signingConfigs.getByName("debug")
+            // 优先使用环境变量注入的正式签名；未配置时回退 debug 签名以便本地直接安装验证 R8 混淆产物
+            signingConfig = if (hasReleaseSigning) {
+                signingConfigs.getByName("release")
+            } else {
+                signingConfigs.getByName("debug")
+            }
         }
     }
 
@@ -91,3 +146,13 @@ dependencies {
 }
 
 apply(from = rootProject.file("gradle/open-source-licenses.gradle.kts"))
+
+// 供 CI 工作流直接读取构建期计算出的版本号，避免通过正则硬解析 Gradle 脚本
+tasks.register("printVersionInfo") {
+    val code = gitCommitCount
+    val name = appVersionName
+    doLast {
+        println("VERSION_CODE=$code")
+        println("VERSION_NAME=$name")
+    }
+}

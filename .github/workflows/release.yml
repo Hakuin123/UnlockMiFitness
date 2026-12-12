@@ -1,0 +1,245 @@
+name: Release
+
+on:
+  push:
+    tags:
+      # 匹配 <versionCode>-<versionName> 格式（例如 18-1.0.2）
+      - '[0-9]*-*'
+  workflow_dispatch:
+    inputs:
+      prerelease:
+        description: '是否标记为预发布版（Pre-release）'
+        type: boolean
+        default: false
+      release_notes:
+        description: '自定义更新日志（留空则由 GitHub 自动生成）'
+        type: string
+        required: false
+        default: ''
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: Build & Publish GitHub Release
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+        with:
+          # versionCode 由 git rev-list --count HEAD 计算，必须拉取完整提交历史
+          fetch-depth: 0
+
+      - name: Set up JDK 25
+        uses: actions/setup-java@v6
+        with:
+          distribution: 'temurin'
+          # 与 gradle/gradle-daemon-jvm.properties 的 toolchainVersion=25 保持一致，避免 Gradle 忽略 JAVA_HOME 并额外从 Foojay 下载 JDK 25
+          java-version: '25'
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v6
+
+      - name: Accept Android SDK licenses
+        env:
+          # 防止部分版本 Android cmdline-tools 的启动脚本在 JDK 25 下误判 Java 版本
+          SKIP_JDK_VERSION_CHECK: 'true'
+        run: |
+          SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          if [ -x "$SDKMANAGER" ]; then
+            # 预先接受许可协议，允许 AGP 按需自动下载 compileSdk 37.2 等组件
+            yes | "$SDKMANAGER" --licenses >/dev/null || true
+          fi
+
+      - name: Resolve and validate version
+        id: version
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INPUT_PRERELEASE: ${{ inputs.prerelease }}
+        run: |
+          chmod +x ./gradlew
+          VERSION_OUTPUT=$(./gradlew :app:printVersionInfo -q)
+          VERSION_CODE=$(echo "$VERSION_OUTPUT" | grep '^VERSION_CODE=' | cut -d'=' -f2)
+          VERSION_NAME=$(echo "$VERSION_OUTPUT" | grep '^VERSION_NAME=' | cut -d'=' -f2)
+
+          if [ -z "$VERSION_CODE" ] || [ -z "$VERSION_NAME" ]; then
+            echo "::error::无法从 Gradle 读取 VERSION_CODE 或 VERSION_NAME"
+            exit 1
+          fi
+
+          EXPECTED_TAG="${VERSION_CODE}-${VERSION_NAME}"
+
+          if [ "${GITHUB_EVENT_NAME}" = "push" ]; then
+            RELEASE_TAG="${GITHUB_REF_NAME}"
+            if [ "$RELEASE_TAG" != "$EXPECTED_TAG" ]; then
+              echo "::error::推送的 Tag (${RELEASE_TAG}) 与当前提交计算出的版本 (${EXPECTED_TAG}) 不一致，请先核对 app/build.gradle.kts 中的 versionName 与提交数。"
+              exit 1
+            fi
+            # 版本名含连字符（如 1.0.2-beta.1）时自动识别为预发布版
+            if [[ "$VERSION_NAME" == *-* ]]; then
+              IS_PRERELEASE="true"
+            else
+              IS_PRERELEASE="false"
+            fi
+          else
+            RELEASE_TAG="$EXPECTED_TAG"
+            if git rev-parse -q --verify "refs/tags/${RELEASE_TAG}" >/dev/null; then
+              echo "::error::Tag ${RELEASE_TAG} 已存在，请勿重复发版。"
+              exit 1
+            fi
+            IS_PRERELEASE="${INPUT_PRERELEASE:-false}"
+          fi
+
+          # 预检同名 GitHub Release（含网页端手动点击 Publish release 或同名草稿），避免编译完成后发布报 422 冲突
+          if gh release view "$RELEASE_TAG" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            echo "::error::GitHub Release ${RELEASE_TAG} 已存在（可能已在网页端手动创建）。请仅通过推送 Tag 或手动运行本工作流发版；如需重新发版，请先删除已有的同名 Release。"
+            exit 1
+          fi
+
+          {
+            echo "version_code=${VERSION_CODE}"
+            echo "version_name=${VERSION_NAME}"
+            echo "release_tag=${RELEASE_TAG}"
+            echo "is_prerelease=${IS_PRERELEASE}"
+          } >> "$GITHUB_OUTPUT"
+
+          echo "Resolved release tag: ${RELEASE_TAG} (prerelease=${IS_PRERELEASE})"
+
+      - name: Configure release signing
+        id: signing
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          MISSING=()
+          if [ -z "${KEYSTORE_BASE64//[[:space:]]/}" ]; then MISSING+=("KEYSTORE_BASE64"); fi
+          if [ -z "${KEYSTORE_PASSWORD//[[:space:]]/}" ]; then MISSING+=("KEYSTORE_PASSWORD"); fi
+          if [ -z "${KEY_ALIAS//[[:space:]]/}" ]; then MISSING+=("KEY_ALIAS"); fi
+          if [ -z "${KEY_PASSWORD//[[:space:]]/}" ]; then MISSING+=("KEY_PASSWORD"); fi
+
+          if [ "${#MISSING[@]}" -gt 0 ]; then
+            echo "::error::正式发版强制要求配置完整的签名 Secrets，当前缺少或为空: ${MISSING[*]}"
+            exit 1
+          fi
+
+          KEYSTORE_PATH="${RUNNER_TEMP}/release.jks"
+          printf '%s' "$KEYSTORE_BASE64" | tr -d '\r\n ' | base64 -d > "$KEYSTORE_PATH"
+          if [ ! -s "$KEYSTORE_PATH" ]; then
+            echo "::error::解码后的 Keystore 文件为空，请检查 KEYSTORE_BASE64 是否有效。"
+            exit 1
+          fi
+
+          echo "keystore_path=${KEYSTORE_PATH}" >> "$GITHUB_OUTPUT"
+          echo "mode=release" >> "$GITHUB_OUTPUT"
+          echo "已加载正式签名 Keystore。"
+
+      - name: Build release APK
+        env:
+          SIGNING_STORE_FILE: ${{ steps.signing.outputs.keystore_path }}
+          SIGNING_STORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          SIGNING_KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          SIGNING_KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: ./gradlew :app:assembleRelease -PrequireReleaseSigning=true --stacktrace
+
+      - name: Prepare release assets
+        id: assets
+        env:
+          VERSION_CODE: ${{ steps.version.outputs.version_code }}
+          VERSION_NAME: ${{ steps.version.outputs.version_name }}
+        run: |
+          APK_SOURCE=$(find app/build/outputs/apk/release -maxdepth 1 -type f -name '*.apk' ! -name '*-unsigned.apk' | head -n 1)
+          if [ -z "$APK_SOURCE" ]; then
+            echo "::error::未找到已签名的 Release APK 产物"
+            exit 1
+          fi
+
+          DIST_DIR="${RUNNER_TEMP}/release-assets"
+          mkdir -p "$DIST_DIR"
+
+          APK_NAME="UnlockMiFitness-v${VERSION_NAME}-${VERSION_CODE}-release.apk"
+          cp "$APK_SOURCE" "${DIST_DIR}/${APK_NAME}"
+
+          (
+            cd "$DIST_DIR"
+            sha256sum "$APK_NAME" > "${APK_NAME}.sha256"
+          )
+
+          {
+            echo "apk_path=${DIST_DIR}/${APK_NAME}"
+            echo "sha256_path=${DIST_DIR}/${APK_NAME}.sha256"
+            echo "apk_name=${APK_NAME}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Clean up temporary keystore
+        if: always()
+        run: rm -f "${RUNNER_TEMP}/release.jks"
+
+      - name: Publish GitHub Release
+        id: publish
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ steps.version.outputs.release_tag }}
+          VERSION_CODE: ${{ steps.version.outputs.version_code }}
+          VERSION_NAME: ${{ steps.version.outputs.version_name }}
+          IS_PRERELEASE: ${{ steps.version.outputs.is_prerelease }}
+          CUSTOM_NOTES: ${{ inputs.release_notes }}
+          APK_PATH: ${{ steps.assets.outputs.apk_path }}
+          SHA256_PATH: ${{ steps.assets.outputs.sha256_path }}
+        run: |
+          ARGS=(
+            "$RELEASE_TAG"
+            "$APK_PATH"
+            "$SHA256_PATH"
+            --title "v${VERSION_NAME} (${VERSION_CODE})"
+          )
+
+          if [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ]; then
+            ARGS+=(--target "${GITHUB_SHA}")
+          fi
+
+          if [ "$IS_PRERELEASE" = "true" ]; then
+            ARGS+=(--prerelease)
+          fi
+
+          if [ -n "$CUSTOM_NOTES" ]; then
+            NOTES_FILE="${RUNNER_TEMP}/release-notes.md"
+            printf '%s\n' "$CUSTOM_NOTES" > "$NOTES_FILE"
+            ARGS+=(--notes-file "$NOTES_FILE")
+          else
+            ARGS+=(--generate-notes)
+          fi
+
+          RELEASE_URL=$(gh release create "${ARGS[@]}")
+          echo "url=${RELEASE_URL}" >> "$GITHUB_OUTPUT"
+          echo "Published: ${RELEASE_URL}"
+
+      - name: Write release summary
+        env:
+          RELEASE_TAG: ${{ steps.version.outputs.release_tag }}
+          VERSION_CODE: ${{ steps.version.outputs.version_code }}
+          VERSION_NAME: ${{ steps.version.outputs.version_name }}
+          IS_PRERELEASE: ${{ steps.version.outputs.is_prerelease }}
+          SIGNING_MODE: ${{ steps.signing.outputs.mode }}
+          APK_NAME: ${{ steps.assets.outputs.apk_name }}
+          RELEASE_URL: ${{ steps.publish.outputs.url }}
+        run: |
+          {
+            echo "### GitHub Release 发布成功"
+            echo ""
+            echo "| 项目 | 值 |"
+            echo "| :--- | :--- |"
+            echo "| Tag | \`${RELEASE_TAG}\` |"
+            echo "| 版本 | \`v${VERSION_NAME} (${VERSION_CODE})\` |"
+            echo "| 签名模式 | \`${SIGNING_MODE}\` |"
+            echo "| 预发布 | \`${IS_PRERELEASE}\` |"
+            echo "| 产物 | \`${APK_NAME}\` |"
+            echo "| Release 链接 | ${RELEASE_URL} |"
+          } >> "$GITHUB_STEP_SUMMARY"
