@@ -17,7 +17,7 @@ on:
         required: false
         default: ''
       release_notes:
-        description: '自定义更新日志（留空则由 GitHub 自动生成）'
+        description: '自定义更新日志（留空则根据提交记录自动生成）'
         type: string
         required: false
         default: ''
@@ -244,13 +244,111 @@ jobs:
             ARGS+=(--prerelease)
           fi
 
+          NOTES_FILE="${RUNNER_TEMP}/release-notes.md"
           if [ -n "$CUSTOM_NOTES" ]; then
-            NOTES_FILE="${RUNNER_TEMP}/release-notes.md"
             printf '%s\n' "$CUSTOM_NOTES" > "$NOTES_FILE"
-            ARGS+=(--notes-file "$NOTES_FILE")
           else
-            ARGS+=(--generate-notes)
+            # 预取已有 Release 状态，避免仅凭 Tag 命名漏判预发布或未公开的草稿版本
+            PRERELEASE_TAGS_JSON=$(gh release list --repo "${GITHUB_REPOSITORY}" --limit 100 --json tagName,isPrerelease,isDraft || echo '[]')
+            PRERELEASE_TAGS_JSON="$PRERELEASE_TAGS_JSON" \
+            NOTES_FILE="$NOTES_FILE" \
+            python3 - <<'PY'
+          import json
+          import os
+          import re
+          import subprocess
+
+          release_tag = os.environ["RELEASE_TAG"]
+          is_prerelease = os.environ["IS_PRERELEASE"] == "true"
+          repo = os.environ["GITHUB_REPOSITORY"]
+          notes_file = os.environ["NOTES_FILE"]
+
+          # 排除已在 GitHub 标记为预发布或仍处于草稿的 Tag，防止未正式公开的版本被当作正式版基线
+          try:
+              releases = json.loads(os.environ.get("PRERELEASE_TAGS_JSON", "[]"))
+          except json.JSONDecodeError:
+              releases = []
+          gh_non_stable_tags = {
+              r["tagName"]
+              for r in releases
+              if r.get("tagName") and (r.get("isPrerelease") or r.get("isDraft"))
+          }
+
+          def git(*args):
+              return subprocess.check_output(["git", *args], text=True).strip()
+
+          def is_stable_tag(tag: str) -> bool:
+              # 正式版 versionName 不含连字符，且未在 GitHub Release 中处于预发布或草稿状态
+              return bool(re.match(r"^\d+-[^-]+$", tag)) and tag not in gh_non_stable_tags
+
+          # Git 默认 v:refname 会把带后缀的预发布排在同前缀正式版之前，需按 versionCode 与正式版优先级重排
+          all_tags = [
+              t for t in git("tag", "--merged", "HEAD", "--sort=-v:refname").splitlines()
+              if t and t != release_tag and re.match(r"^\d+-.+$", t)
+          ]
+          all_tags.sort(key=lambda t: (int(t.split("-", 1)[0]), is_stable_tag(t)), reverse=True)
+
+          # 正式版回溯到上一个正式版，保证涵盖其间所有测试版改动；测试版回溯到上一个任意版本
+          prev_tag = None
+          for tag in all_tags:
+              if is_prerelease or is_stable_tag(tag):
+                  prev_tag = tag
+                  break
+
+          commit_range = f"{prev_tag}..HEAD" if prev_tag else "HEAD"
+          raw_log = git("log", "--no-merges", "--format=%h%x1f%s", commit_range)
+
+          sections = {
+              "feat": ("### 新功能", []),
+              "fix": ("### 问题修复", []),
+              "opt": ("### 优化与重构", []),
+              "docs": ("### 文档更新", []),
+              "other": ("### 其它变更", []),
+          }
+
+          cc_pattern = re.compile(r"^([a-zA-Z]+)(?:\(([^)]+)\))?(!)?:\s*(.+)$")
+
+          for line in raw_log.splitlines():
+              if not line:
+                  continue
+              short_sha, subject = line.split("\x1f", 1)
+              match = cc_pattern.match(subject)
+              if match:
+                  ctype, scope, breaking, desc = match.groups()
+                  ctype_lower = ctype.lower()
+                  prefix = "**Breaking:** " if breaking else ""
+                  scope_prefix = f"**{scope}:** " if scope else ""
+                  if ctype_lower == "feat":
+                      sections["feat"][1].append(f"- {prefix}{scope_prefix}{desc} ({short_sha})")
+                  elif ctype_lower == "fix":
+                      sections["fix"][1].append(f"- {prefix}{scope_prefix}{desc} ({short_sha})")
+                  elif ctype_lower in ("perf", "refactor"):
+                      sections["opt"][1].append(f"- {prefix}{scope_prefix}{desc} ({short_sha})")
+                  elif ctype_lower == "docs":
+                      sections["docs"][1].append(f"- {prefix}{scope_prefix}{desc} ({short_sha})")
+                  else:
+                      # 面向开发/构建的提交（ci/chore/build 等）归入其它变更，保留原始前缀便于区分
+                      sections["other"][1].append(f"- {subject} ({short_sha})")
+              else:
+                  sections["other"][1].append(f"- {subject} ({short_sha})")
+
+          parts = []
+          for key in ("feat", "fix", "opt", "docs", "other"):
+              title, items = sections[key]
+              if items:
+                  parts.append(title + "\n" + "\n".join(items))
+
+          if not parts:
+              parts.append("暂无提交记录。")
+
+          if prev_tag:
+              parts.append(f"**Full Changelog**: https://github.com/{repo}/compare/{prev_tag}...{release_tag}")
+
+          with open(notes_file, "w", encoding="utf-8") as f:
+              f.write("\n\n".join(parts) + "\n")
+          PY
           fi
+          ARGS+=(--notes-file "$NOTES_FILE")
 
           RELEASE_URL=$(gh release create "${ARGS[@]}")
           echo "url=${RELEASE_URL}" >> "$GITHUB_OUTPUT"
