@@ -47,9 +47,6 @@ jobs:
         uses: gradle/actions/setup-gradle@v6
 
       - name: Accept Android SDK licenses
-        env:
-          # 防止部分版本 Android cmdline-tools 的启动脚本在 JDK 25 下误判 Java 版本
-          SKIP_JDK_VERSION_CHECK: 'true'
         run: |
           SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
           if [ -x "$SDKMANAGER" ]; then
