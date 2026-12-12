@@ -306,31 +306,26 @@ jobs:
               "other": ("### 其它变更", []),
           }
 
-          cc_pattern = re.compile(r"^([a-zA-Z]+)(?:\(([^)]+)\))?(!)?:\s*(.+)$")
+          cc_pattern = re.compile(r"^([a-zA-Z]+)(?:\([^)]+\))?!?:")
 
           for line in raw_log.splitlines():
               if not line:
                   continue
               short_sha, subject = line.split("\x1f", 1)
               match = cc_pattern.match(subject)
-              if match:
-                  ctype, scope, breaking, desc = match.groups()
-                  ctype_lower = ctype.lower()
-                  prefix = "**Breaking:** " if breaking else ""
-                  scope_prefix = f"**{scope}:** " if scope else ""
-                  if ctype_lower == "feat":
-                      sections["feat"][1].append(f"- {prefix}{scope_prefix}{desc} ({short_sha})")
-                  elif ctype_lower == "fix":
-                      sections["fix"][1].append(f"- {prefix}{scope_prefix}{desc} ({short_sha})")
-                  elif ctype_lower in ("perf", "refactor"):
-                      sections["opt"][1].append(f"- {prefix}{scope_prefix}{desc} ({short_sha})")
-                  elif ctype_lower == "docs":
-                      sections["docs"][1].append(f"- {prefix}{scope_prefix}{desc} ({short_sha})")
-                  else:
-                      # 面向开发/构建的提交（ci/chore/build 等）归入其它变更，保留原始前缀便于区分
-                      sections["other"][1].append(f"- {subject} ({short_sha})")
+              ctype = match.group(1).lower() if match else ""
+              # 条目保留完整提交标题
+              entry = f"- {subject} ({short_sha})"
+              if ctype == "feat":
+                  sections["feat"][1].append(entry)
+              elif ctype == "fix":
+                  sections["fix"][1].append(entry)
+              elif ctype in ("perf", "refactor"):
+                  sections["opt"][1].append(entry)
+              elif ctype == "docs":
+                  sections["docs"][1].append(entry)
               else:
-                  sections["other"][1].append(f"- {subject} ({short_sha})")
+                  sections["other"][1].append(entry)
 
           parts = []
           for key in ("feat", "fix", "opt", "docs", "other"):
