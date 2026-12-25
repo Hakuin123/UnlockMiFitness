@@ -347,7 +347,47 @@ jobs:
 
           RELEASE_URL=$(gh release create "${ARGS[@]}")
           echo "url=${RELEASE_URL}" >> "$GITHUB_OUTPUT"
+          echo "notes_file=${NOTES_FILE}" >> "$GITHUB_OUTPUT"
           echo "Published: ${RELEASE_URL}"
+
+      - name: Sync release to Xposed-Modules-Repo
+        id: xposed_sync
+        if: steps.version.outputs.is_prerelease == 'false'
+        env:
+          GH_TOKEN: ${{ secrets.XPOSED_REPO_TOKEN }}
+          XPOSED_REPO: Xposed-Modules-Repo/dev.hk256.unlockmifitness
+          RELEASE_TAG: ${{ steps.version.outputs.release_tag }}
+          VERSION_CODE: ${{ steps.version.outputs.version_code }}
+          VERSION_NAME: ${{ steps.version.outputs.version_name }}
+          APK_PATH: ${{ steps.assets.outputs.apk_path }}
+          SHA256_PATH: ${{ steps.assets.outputs.sha256_path }}
+          NOTES_FILE: ${{ steps.publish.outputs.notes_file }}
+        run: |
+          if [ -z "${GH_TOKEN//[[:space:]]/}" ]; then
+            echo "::notice::未配置 XPOSED_REPO_TOKEN Secret，已跳过同步至 ${XPOSED_REPO}。"
+            echo "status=已跳过（未配置 XPOSED_REPO_TOKEN）" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          if gh release view "$RELEASE_TAG" --repo "$XPOSED_REPO" >/dev/null 2>&1; then
+            EXISTING_URL=$(gh release view "$RELEASE_TAG" --repo "$XPOSED_REPO" --json url --jq '.url')
+            echo "::notice::${XPOSED_REPO} 已存在 Release ${RELEASE_TAG}，跳过重复同步。"
+            echo "status=已存在（跳过）" >> "$GITHUB_OUTPUT"
+            echo "url=${EXISTING_URL}" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          SYNC_URL=$(gh release create \
+            "$RELEASE_TAG" \
+            "$APK_PATH" \
+            "$SHA256_PATH" \
+            --repo "$XPOSED_REPO" \
+            --title "v${VERSION_NAME} (${VERSION_CODE})" \
+            --notes-file "$NOTES_FILE")
+
+          echo "status=已同步" >> "$GITHUB_OUTPUT"
+          echo "url=${SYNC_URL}" >> "$GITHUB_OUTPUT"
+          echo "Synced to Xposed-Modules-Repo: ${SYNC_URL}"
 
       - name: Write release summary
         env:
@@ -358,7 +398,16 @@ jobs:
           SIGNING_MODE: ${{ steps.signing.outputs.mode }}
           APK_NAME: ${{ steps.assets.outputs.apk_name }}
           RELEASE_URL: ${{ steps.publish.outputs.url }}
+          XPOSED_SYNC_STATUS: ${{ steps.xposed_sync.outputs.status }}
+          XPOSED_SYNC_URL: ${{ steps.xposed_sync.outputs.url }}
         run: |
+          if [ "${IS_PRERELEASE}" = "true" ]; then
+            XPOSED_DISPLAY="已跳过（仅同步正式版）"
+          elif [ -n "${XPOSED_SYNC_URL}" ]; then
+            XPOSED_DISPLAY="${XPOSED_SYNC_STATUS}（${XPOSED_SYNC_URL}）"
+          else
+            XPOSED_DISPLAY="${XPOSED_SYNC_STATUS:-未执行}"
+          fi
           {
             echo "### GitHub Release 发布成功"
             echo ""
@@ -370,4 +419,5 @@ jobs:
             echo "| 预发布 | \`${IS_PRERELEASE}\` |"
             echo "| 产物 | \`${APK_NAME}\` |"
             echo "| Release 链接 | ${RELEASE_URL} |"
+            echo "| Xposed 仓库同步 | ${XPOSED_DISPLAY} |"
           } >> "$GITHUB_STEP_SUMMARY"
