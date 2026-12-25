@@ -12,7 +12,7 @@ val gitCommitCount: Int = providers.exec {
 }.get()
 
 // 集中维护基础版本名；CI 预发布构建可通过 -PversionSuffix 动态注入后缀，无需为测试包额外提交代码
-val baseVersionName = "1.0.1"
+val baseVersionName = "1.0.2"
 val versionSuffix = providers.gradleProperty("versionSuffix").orNull
     ?.trim()
     ?.removePrefix("-")
