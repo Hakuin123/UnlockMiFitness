@@ -67,6 +67,8 @@ class UnlockMiFitnessModule() : XposedModule() {
     private var suppressPhoneToBandUntilMs: Long = 0L
     @Volatile
     private var suppressedExpectedDndState: Boolean? = null
+    @Volatile
+    private var nativeZenSyncRomSupported: Boolean? = null
 
     @Volatile
     private var cachedRemotePrefs: SharedPreferences? = null
@@ -100,6 +102,7 @@ class UnlockMiFitnessModule() : XposedModule() {
         inGetDeviceZenRulesDepth.remove()
         ignoreBatteryOptScopeDepth.remove()
         unregisterZenModeBridge()
+        nativeZenSyncRomSupported = null
         cachedRemotePrefs = null
         return true
     }
@@ -698,15 +701,13 @@ class UnlockMiFitnessModule() : XposedModule() {
                 .setId("b2_is_support_zen_sync_rom")
                 .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
                 .intercept { chain ->
-                    if (isFeatureEnabled(PrefsContract.KEY_ZEN_MODE_SYNC)) {
-                        true
-                    } else {
-                        chain.proceed()
-                    }
+                    val nativeSupported = (chain.proceed() as? Boolean) ?: false
+                    nativeZenSyncRomSupported = nativeSupported
+                    nativeSupported || isFeatureEnabled(PrefsContract.KEY_ZEN_MODE_SYNC)
                 }
         }
 
-        // 2. 在宿主注册 MIUI 勿扰广播时，同时挂载标准 Android 勿扰广播与 Settings.Global("zen_mode") 监听
+        // 2. 在非原生 HyperOS 设备上，宿主注册 MIUI 勿扰广播时挂载标准 Android 勿扰广播与 Settings.Global("zen_mode") 监听
         hookSafely("B2:ZenModeSyncHelper.registerZenModeListener") {
             val method = helperClass.getDeclaredMethod("registerZenModeListener")
             hook(method)
@@ -714,14 +715,16 @@ class UnlockMiFitnessModule() : XposedModule() {
                 .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
                 .intercept { chain ->
                     val result = chain.proceed()
-                    if (isFeatureEnabled(PrefsContract.KEY_ZEN_MODE_SYNC)) {
+                    if (isFeatureEnabled(PrefsContract.KEY_ZEN_MODE_SYNC) &&
+                        !isNativeZenSyncRom(resolveHostApplication(classLoader))
+                    ) {
                         registerStandardZenModeBridge(classLoader, helperClass)
                     }
                     result
                 }
         }
 
-        // 3. 手机 -> 手环：用标准 NotificationManager.getCurrentInterruptionFilter() 替代 ExtraNotificationManager.isManualRuleActive()
+        // 3. 手机 -> 手环（非原生 HyperOS 路径 B）：用标准 NotificationManager 替代 ExtraNotificationManager.isManualRuleActive()
         hookSafely("B2:ZenModeSyncHelper.isManualRuleActiveWithReflection") {
             runCatching {
                 deoptimize(helperClass.getDeclaredMethod("setZenRule", Context::class.java))
@@ -731,24 +734,26 @@ class UnlockMiFitnessModule() : XposedModule() {
                 .setId("b2_is_manual_rule_active")
                 .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
                 .intercept { chain ->
-                    if (!isFeatureEnabled(PrefsContract.KEY_ZEN_MODE_SYNC)) {
+                    val app = resolveHostApplication(classLoader)
+                    if (!isFeatureEnabled(PrefsContract.KEY_ZEN_MODE_SYNC) || isNativeZenSyncRom(app)) {
                         return@intercept chain.proceed()
                     }
-                    val app = resolveHostApplication(classLoader) ?: return@intercept false
+                    if (app == null) return@intercept false
                     val active = isPhoneDndActive(app)
                     lastKnownPhoneDndState = active
                     active
                 }
         }
 
-        // 4. 手机 -> 手环：屏蔽 ExtraNotificationManager.getMiuiAutomaticZenRules() 反射异常，返回可变空列表供宿主追加 manual_zen_rule
+        // 4. 手机 -> 手环（非原生 HyperOS 路径 B）：屏蔽 ExtraNotificationManager.getMiuiAutomaticZenRules() 反射异常
         hookSafely("B2:ZenModeSyncHelper.getMiuiZenRules") {
             val method = helperClass.getDeclaredMethod("getMiuiZenRules", Context::class.java)
             hook(method)
                 .setId("b2_get_miui_zen_rules")
                 .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
                 .intercept { chain ->
-                    if (isFeatureEnabled(PrefsContract.KEY_ZEN_MODE_SYNC)) {
+                    val context = (chain.args.firstOrNull() as? Context) ?: resolveHostApplication(classLoader)
+                    if (isFeatureEnabled(PrefsContract.KEY_ZEN_MODE_SYNC) && !isNativeZenSyncRom(context)) {
                         ArrayList<Any>()
                     } else {
                         chain.proceed()
@@ -756,14 +761,16 @@ class UnlockMiFitnessModule() : XposedModule() {
                 }
         }
 
-        // 5. 手机 -> 手环：非小米系统缺少 Settings.Secure("manual_zen_mode_last_update_time")，补全有效秒级时间戳避免手环丢弃
+        // 5. 手机 -> 手环（非原生 HyperOS 路径 B）：非小米系统缺少 manual_zen_mode_last_update_time，补全有效秒级时间戳
         hookSafely("B2:ZenModeSyncHelper.syncZenRule") {
             val method = findMethodByNameAndArity(helperClass, "syncZenRule", 1)
             hook(method)
                 .setId("b2_sync_zen_rule_timestamp")
                 .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
                 .intercept { chain ->
-                    if (isFeatureEnabled(PrefsContract.KEY_ZEN_MODE_SYNC)) {
+                    if (isFeatureEnabled(PrefsContract.KEY_ZEN_MODE_SYNC) &&
+                        !isNativeZenSyncRom(resolveHostApplication(classLoader))
+                    ) {
                         val rules = chain.args.firstOrNull() as? List<*>
                         if (rules != null) {
                             patchManualRuleTimestamp(rules)
@@ -795,17 +802,17 @@ class UnlockMiFitnessModule() : XposedModule() {
                 }
         }
 
-        // 7. 手环 -> 手机：解析手环上报的规则包（efs.a），调用标准 NotificationManager.setInterruptionFilter() 同步手机勿扰状态
+        // 7. 手环 -> 手机（非原生 HyperOS 路径 B）：解析手环上报的规则包（efs.a），调用标准 NotificationManager.setInterruptionFilter()
         hookSafely("B2:ZenModeSyncHelper.handleDeviceZenRule") {
             val method = findMethodByNameAndArity(helperClass, "handleDeviceZenRule", 2)
             hook(method)
                 .setId("b2_handle_device_zen_rule")
                 .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
                 .intercept { chain ->
-                    if (!isFeatureEnabled(PrefsContract.KEY_ZEN_MODE_SYNC)) {
+                    val context = (chain.args.getOrNull(0) as? Context) ?: resolveHostApplication(classLoader)
+                    if (!isFeatureEnabled(PrefsContract.KEY_ZEN_MODE_SYNC) || isNativeZenSyncRom(context)) {
                         return@intercept chain.proceed()
                     }
-                    val context = (chain.args.getOrNull(0) as? Context) ?: resolveHostApplication(classLoader)
                     val ruleListPacket = chain.args.getOrNull(1)
                     if (context != null && ruleListPacket != null) {
                         applyBandZenRulesToPhone(context, ruleListPacket)
@@ -814,18 +821,121 @@ class UnlockMiFitnessModule() : XposedModule() {
                 }
         }
 
-        // 8. 关闭「与手机同步」时拦截原方法对 ExtraNotificationManager.updateZenRules 的反射，且不强制关闭用户手机原有勿扰
+        // 8. 关闭「与手机同步」时（非原生 HyperOS 路径 B），拦截原方法对 ExtraNotificationManager.updateZenRules 的反射
         hookSafely("B2:ZenModeSyncHelper.removeDeviceZenRule") {
             val method = helperClass.getDeclaredMethod("removeDeviceZenRule", Context::class.java)
             hook(method)
                 .setId("b2_remove_device_zen_rule")
                 .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
                 .intercept { chain ->
-                    if (isFeatureEnabled(PrefsContract.KEY_ZEN_MODE_SYNC)) {
+                    val context = (chain.args.firstOrNull() as? Context) ?: resolveHostApplication(classLoader)
+                    if (isFeatureEnabled(PrefsContract.KEY_ZEN_MODE_SYNC) && !isNativeZenSyncRom(context)) {
                         null
                     } else {
                         chain.proceed()
                     }
+                }
+        }
+
+        // 9. 路径 A 回退（Android 15+ 且穿戴设备不支持规则同步能力位 capabilityV3 & 4，但支持 quiet_mode 2/23）：
+        //    放行 ZenUtils.isSupportZenMode 以恢复设置入口、引导页开关、连接同步与 2/42 开关回调
+        hookSafely("B2:ZenUtils.isSupportZenMode") {
+            val zenUtilsClass = Class.forName(
+                "com.xiaomi.fitness.devicesettings.utils.ZenUtils",
+                false,
+                classLoader
+            )
+            val wearableModelClass = Class.forName(
+                "com.xiaomi.fitness.device.manager.export.WearableDeviceModel",
+                false,
+                classLoader
+            )
+            runCatching {
+                deoptimize(findMethodByNameAndArity(zenUtilsClass, "isSupportZenMode\$default", 4))
+            }
+            runCatching {
+                deoptimize(zenUtilsClass.getDeclaredMethod("postSetZenMode", Boolean::class.javaPrimitiveType))
+            }
+            runCatching {
+                val featureModuleClass = Class.forName(
+                    "com.xiaomi.fitness.devicesettings.di.FeatureItemModule",
+                    false,
+                    classLoader
+                )
+                deoptimize(
+                    featureModuleClass.getDeclaredMethod("provideZenModeItem\$lambda\$102", wearableModelClass)
+                )
+            }
+            val method = zenUtilsClass.getDeclaredMethod("isSupportZenMode", wearableModelClass)
+            hook(method)
+                .setId("b2_zen_utils_is_support_zen_mode")
+                .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                .intercept { chain ->
+                    val supported = (chain.proceed() as? Boolean) ?: false
+                    if (supported || !isFeatureEnabled(PrefsContract.KEY_ZEN_MODE_SYNC)) {
+                        supported
+                    } else {
+                        shouldUseZenPathAFallback(classLoader, chain.args.firstOrNull())
+                    }
+                }
+        }
+
+        // 10. 路径 A 手环 -> 手机（2/23）：原生 HyperOS 上改走 ExtraNotificationManager.updateZenRules 避免 SDK 35+ 隐式规则；
+        //     非小米设备上继续走标准 setInterruptionFilter 并开启回环抑制窗口
+        hookSafely("B2:ZenUtils.postSetZenMode") {
+            val zenUtilsClass = Class.forName(
+                "com.xiaomi.fitness.devicesettings.utils.ZenUtils",
+                false,
+                classLoader
+            )
+            val method = zenUtilsClass.getDeclaredMethod("postSetZenMode", Boolean::class.javaPrimitiveType)
+            hook(method)
+                .setId("b2_zen_utils_post_set_zen_mode")
+                .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                .intercept { chain ->
+                    if (!isFeatureEnabled(PrefsContract.KEY_ZEN_MODE_SYNC) ||
+                        !shouldUseZenPathAFallback(classLoader, null)
+                    ) {
+                        return@intercept chain.proceed()
+                    }
+                    val isOpen = (chain.args.firstOrNull() as? Boolean) ?: false
+                    val app = resolveHostApplication(classLoader)
+                    if (app != null && isNativeZenSyncRom(app)) {
+                        setPhoneManualZenViaHyperOs(classLoader, app, isOpen)
+                        null
+                    } else {
+                        suppressedExpectedDndState = isOpen
+                        suppressPhoneToBandUntilMs = SystemClock.elapsedRealtime() + ZEN_LOOP_SUPPRESS_MS
+                        lastKnownPhoneDndState = isOpen
+                        chain.proceed()
+                    }
+                }
+        }
+
+        // 11. 路径 A 手机 -> 手环（原生 HyperOS）：路径 B 的 ZEN_RULE_CHANGED 广播到达时，驱动路径 A 的 contentObserver 发 2/23
+        hookSafely("B2:ZenModeSyncReceiver.onReceive") {
+            val receiverClass = Class.forName(
+                "com.xiaomi.fitness.devicesettings.common.zenmode.ZenModeSyncHelper\$mZenModeSyncReceiver\$1",
+                false,
+                classLoader
+            )
+            val method = receiverClass.getDeclaredMethod("onReceive", Context::class.java, Intent::class.java)
+            hook(method)
+                .setId("b2_zen_rule_receiver_path_a_bridge")
+                .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                .intercept { chain ->
+                    val result = chain.proceed()
+                    val context = (chain.args.getOrNull(0) as? Context) ?: resolveHostApplication(classLoader)
+                    val intent = chain.args.getOrNull(1) as? Intent
+                    if (isFeatureEnabled(PrefsContract.KEY_ZEN_MODE_SYNC) &&
+                        isNativeZenSyncRom(context) &&
+                        intent?.action == ACTION_MIUI_ZEN_RULE_CHANGED &&
+                        isCurrentDeviceConnected(classLoader) &&
+                        shouldUseZenPathAFallback(classLoader, null)
+                    ) {
+                        triggerZenUtilsObserver(classLoader)
+                    }
+                    result
                 }
         }
     }
@@ -1142,7 +1252,7 @@ class UnlockMiFitnessModule() : XposedModule() {
             // 热重载关闭线程池瞬间若恰有主线程广播/Observer 回调排队到达，捕获 RejectedExecutionException 防止宿主崩溃
             try {
                 executor.execute {
-                    handlePhoneDndChanged(app, helperClass, source)
+                    handlePhoneDndChanged(classLoader, app, helperClass, source)
                 }
             } catch (_: Throwable) {
             }
@@ -1204,7 +1314,12 @@ class UnlockMiFitnessModule() : XposedModule() {
         zenListenerRegistered.set(false)
     }
 
-    private fun handlePhoneDndChanged(app: Application, helperClass: Class<*>, source: String) {
+    private fun handlePhoneDndChanged(
+        classLoader: ClassLoader,
+        app: Application,
+        helperClass: Class<*>,
+        source: String
+    ) {
         if (!isFeatureEnabled(PrefsContract.KEY_ZEN_MODE_SYNC)) {
             return
         }
@@ -1228,17 +1343,138 @@ class UnlockMiFitnessModule() : XposedModule() {
         runCatching {
             val helperInstance = helperClass.getDeclaredField("INSTANCE").get(null)
             val isSupportZenMode = helperClass.getDeclaredMethod("isSupportZenMode", Context::class.java)
-            val enabled = (isSupportZenMode.invoke(helperInstance, app) as? Boolean) ?: false
-            if (!enabled) {
-                return
+            val pathBEnabled = (isSupportZenMode.invoke(helperInstance, app) as? Boolean) ?: false
+            if (pathBEnabled) {
+                val setZenRule = helperClass.getDeclaredMethod("setZenRule", Context::class.java).apply {
+                    isAccessible = true
+                }
+                log(Log.INFO, TAG, "B2 检测到手机勿扰变化($source) -> $currentDnd，正在同步至手环(路径B)")
+                setZenRule.invoke(helperInstance, app)
+            } else if (isCurrentDeviceConnected(classLoader) && shouldUseZenPathAFallback(classLoader, null)) {
+                log(Log.INFO, TAG, "B2 检测到手机勿扰变化($source) -> $currentDnd，正在同步至手环(路径A)")
+                triggerZenUtilsObserver(classLoader)
             }
-            val setZenRule = helperClass.getDeclaredMethod("setZenRule", Context::class.java).apply {
-                isAccessible = true
-            }
-            log(Log.INFO, TAG, "B2 检测到手机勿扰变化($source) -> $currentDnd，正在同步至手环")
-            setZenRule.invoke(helperInstance, app)
         }.onFailure { t ->
             log(Log.WARN, TAG, "B2 手机勿扰同步至手环失败", t)
+        }
+    }
+
+    private fun isNativeZenSyncRom(context: Context?): Boolean {
+        nativeZenSyncRomSupported?.let { return it }
+        if (context == null) {
+            return false
+        }
+        val supported = runCatching {
+            val extraNmClass = Class.forName("android.app.ExtraNotificationManager")
+            val method = extraNmClass.getDeclaredMethod("syncZenRulesSupported", Context::class.java).apply {
+                isAccessible = true
+            }
+            (method.invoke(null, context) as? Boolean) ?: false
+        }.getOrDefault(false)
+        nativeZenSyncRomSupported = supported
+        return supported
+    }
+
+    /**
+     * 判断当前（或指定）穿戴设备是否应启用路径 A（ZenUtils 2/23）回退：
+     * 仅当设备不支持规则级勿扰同步（capabilityV3 bit 4 == 0）且声明支持 quiet_mode 时返回 true。
+     */
+    private fun shouldUseZenPathAFallback(classLoader: ClassLoader, deviceModelArg: Any?): Boolean {
+        return runCatching {
+            val manager = resolveWearableDeviceManager(classLoader) ?: return@runCatching false
+            val model = deviceModelArg ?: manager.javaClass.getMethod("getCurrentDeviceModel").invoke(manager)
+                ?: return@runCatching false
+            val did = model.javaClass.getMethod("getDid").invoke(model) as? String ?: return@runCatching false
+            val capV3 = (manager.javaClass.getMethod("getDeviceCapabilityV3", String::class.java)
+                .invoke(manager, did) as? Long) ?: 0L
+            if ((capV3 and DEVICE_CAPABILITY_V3_ZEN_RULE_SYNC) != 0L) {
+                return@runCatching false
+            }
+            val deviceModelClass = Class.forName(
+                "com.xiaomi.fitness.device.manager.DeviceModel",
+                false,
+                classLoader
+            )
+            val extClass = Class.forName(
+                "com.xiaomi.fitness.device.manager.DeviceModelExtKt",
+                false,
+                classLoader
+            )
+            val isSupportFeature = extClass.getDeclaredMethod(
+                "isSupportFeature",
+                deviceModelClass,
+                String::class.java
+            )
+            (isSupportFeature.invoke(null, model, FEATURE_QUIET_MODE) as? Boolean) ?: false
+        }.getOrDefault(false)
+    }
+
+    private fun isCurrentDeviceConnected(classLoader: ClassLoader): Boolean {
+        return runCatching {
+            val manager = resolveWearableDeviceManager(classLoader) ?: return@runCatching false
+            (manager.javaClass.getMethod("isConnected").invoke(manager) as? Boolean) ?: false
+        }.getOrDefault(false)
+    }
+
+    private fun resolveWearableDeviceManager(classLoader: ClassLoader): Any? {
+        return runCatching {
+            val managerClass = Class.forName(
+                "com.xiaomi.fitness.device.manager.export.WearableDeviceManager",
+                false,
+                classLoader
+            )
+            val companionClass = Class.forName(
+                "com.xiaomi.fitness.device.manager.export.WearableDeviceManager\$Companion",
+                false,
+                classLoader
+            )
+            val companion = managerClass.getDeclaredField("Companion").apply { isAccessible = true }.get(null)
+            val extClass = Class.forName(
+                "com.xiaomi.fitness.device.manager.export.DeviceManagerExtKt",
+                false,
+                classLoader
+            )
+            extClass.getDeclaredMethod("getInstance", companionClass).invoke(null, companion)
+        }.getOrNull()
+    }
+
+    private fun triggerZenUtilsObserver(classLoader: ClassLoader) {
+        runCatching {
+            val zenUtilsClass = Class.forName(
+                "com.xiaomi.fitness.devicesettings.utils.ZenUtils",
+                true,
+                classLoader
+            )
+            val observerField = zenUtilsClass.getDeclaredField("contentObserver").apply { isAccessible = true }
+            val observer = observerField.get(null) as? ContentObserver ?: return
+            observer.onChange(false)
+        }.onFailure { t ->
+            log(Log.WARN, TAG, "B2 触发路径 A ZenUtils.contentObserver 失败", t)
+        }
+    }
+
+    private fun setPhoneManualZenViaHyperOs(classLoader: ClassLoader, app: Application, isOpen: Boolean) {
+        runCatching {
+            val zenUtilsClass = Class.forName(
+                "com.xiaomi.fitness.devicesettings.utils.ZenUtils",
+                true,
+                classLoader
+            )
+            val preValueField = zenUtilsClass.getDeclaredField("preValue").apply { isAccessible = true }
+            preValueField.setBoolean(null, isOpen)
+            val nowSec = System.currentTimeMillis() / 1000L
+            val extraNmClass = Class.forName("android.app.ExtraNotificationManager")
+            val updateZenRules = extraNmClass.getDeclaredMethod(
+                "updateZenRules",
+                Context::class.java,
+                Boolean::class.javaPrimitiveType,
+                Long::class.javaPrimitiveType,
+                List::class.java
+            ).apply { isAccessible = true }
+            updateZenRules.invoke(null, app, isOpen, nowSec, ArrayList<Any>())
+            log(Log.INFO, TAG, "B2 路径 A 手环 -> 手机(HyperOS updateZenRules) -> $isOpen @$nowSec")
+        }.onFailure { t ->
+            log(Log.WARN, TAG, "B2 路径 A 调用 ExtraNotificationManager.updateZenRules 失败", t)
         }
     }
 
@@ -1505,6 +1741,9 @@ class UnlockMiFitnessModule() : XposedModule() {
         private const val TAG = "UnlockMiFitness"
         private const val SPORT_CAPTURE_CAPABILITY_BIT = 65536
         private const val ZEN_RULE_SYNC_CAPABILITY_BIT = 1048576
+        private const val DEVICE_CAPABILITY_V3_ZEN_RULE_SYNC = 4L
+        private const val FEATURE_QUIET_MODE = "quiet_mode"
+        private const val ACTION_MIUI_ZEN_RULE_CHANGED = "miui.intent.action.ZEN_RULE_CHANGED"
         private const val ZEN_LOOP_SUPPRESS_MS = 2000L
         private const val LEVEL_INVALID = -1
         private const val LEVEL_NO_RESTRICT = 0
