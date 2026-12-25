@@ -899,7 +899,7 @@ internal fun ThemeSettingsScreen(
                             checked = uiSettings.monetEnabled,
                             onCheckedChange = onMonetChange,
                             title = "启用 Monet 颜色",
-                            summary = "跟随系统壁纸动态取色（占位）",
+                            summary = "跟随系统壁纸动态取色",
                             startAction = {
                                 MiuixItemVectorIcon(Icons.Rounded.AutoAwesome)
                             }

@@ -87,6 +87,7 @@ import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.nestedscroll.nestedScroll
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.text.font.FontWeight
@@ -149,9 +150,11 @@ import top.yukonga.miuix.kmp.overlay.OverlayDialog
 import top.yukonga.miuix.kmp.preference.SwitchPreference
 import top.yukonga.miuix.kmp.symbol.VariableSymbol
 import top.yukonga.miuix.kmp.symbol.rememberSymbolPainter
+import top.yukonga.miuix.kmp.theme.ColorSchemeMode
 import top.yukonga.miuix.kmp.theme.MiuixTheme
-import top.yukonga.miuix.kmp.theme.darkColorScheme
-import top.yukonga.miuix.kmp.theme.lightColorScheme
+import top.yukonga.miuix.kmp.theme.ThemeColorSpec
+import top.yukonga.miuix.kmp.theme.ThemeController
+import top.yukonga.miuix.kmp.theme.ThemePaletteStyle
 import top.yukonga.miuix.kmp.utils.PagerGestureNestedScrollConnection
 import top.yukonga.miuix.kmp.utils.PagerInterceptionMode
 import top.yukonga.miuix.kmp.utils.PagerNavigationSpringSpec
@@ -294,7 +297,11 @@ class MainActivity : ComponentActivity() {
                 enableEdgeToEdge(statusBarStyle = barStyle, navigationBarStyle = barStyle)
             }
 
-            UnlockMiFitnessTheme(isDarkTheme = isDarkTheme) {
+            UnlockMiFitnessTheme(
+                isDarkTheme = isDarkTheme,
+                themeMode = uiSettings.themeMode,
+                monetEnabled = uiSettings.monetEnabled
+            ) {
                 UnlockMiFitnessApp(
                     isDarkTheme = isDarkTheme,
                     uiSettings = uiSettings,
@@ -308,10 +315,57 @@ class MainActivity : ComponentActivity() {
 @Composable
 private fun UnlockMiFitnessTheme(
     isDarkTheme: Boolean,
+    themeMode: ThemeMode,
+    monetEnabled: Boolean,
     content: @Composable () -> Unit
 ) {
-    val colors = if (isDarkTheme) darkColorScheme() else lightColorScheme()
-    MiuixTheme(colors = colors, content = content)
+    val context = LocalContext.current
+    val configuration = LocalConfiguration.current
+    val colorSchemeMode = if (monetEnabled) {
+        when (themeMode) {
+            ThemeMode.SYSTEM -> ColorSchemeMode.MonetSystem
+            ThemeMode.LIGHT -> ColorSchemeMode.MonetLight
+            ThemeMode.DARK -> ColorSchemeMode.MonetDark
+        }
+    } else {
+        when (themeMode) {
+            ThemeMode.SYSTEM -> ColorSchemeMode.System
+            ThemeMode.LIGHT -> ColorSchemeMode.Light
+            ThemeMode.DARK -> ColorSchemeMode.Dark
+        }
+    }
+    // 参考 KernelSU 的 MiuixTheme 实现：显式读取系统动态主色作为 keyColor，
+    // 避免 miuix 默认读取 Settings.Secure 中的 system_palette 导致部分 ROM 上取色偏差
+    val keyColor = remember(context, configuration, monetEnabled, isDarkTheme) {
+        if (monetEnabled) resolveDynamicSeedColor(context, isDarkTheme) else null
+    }
+    val controller = remember(colorSchemeMode, keyColor, isDarkTheme) {
+        ThemeController(
+            colorSchemeMode = colorSchemeMode,
+            keyColor = keyColor,
+            isDark = isDarkTheme,
+            paletteStyle = ThemePaletteStyle.TonalSpot,
+            colorSpec = ThemeColorSpec.Spec2025
+        )
+    }
+    MiuixTheme(controller = controller, content = content)
+}
+
+/**
+ * 读取与 Compose Material3 dynamicDarkColorScheme/dynamicLightColorScheme 主色一致的系统动态色，
+ * 避免为单一取色逻辑引入完整的 material3 依赖。
+ */
+private fun resolveDynamicSeedColor(context: Context, isDarkTheme: Boolean): Color? {
+    val resId = when {
+        Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE -> {
+            if (isDarkTheme) android.R.color.system_primary_dark else android.R.color.system_primary_light
+        }
+        Build.VERSION.SDK_INT >= Build.VERSION_CODES.S -> {
+            if (isDarkTheme) android.R.color.system_accent1_200 else android.R.color.system_accent1_600
+        }
+        else -> return null
+    }
+    return Color(context.resources.getColor(resId, context.theme))
 }
 
 @Composable
@@ -683,7 +737,6 @@ private fun UnlockMiFitnessApp(
                 onMonetChange = { enabled ->
                     UiSettingsStore.saveMonetEnabled(context, enabled)
                     onUiSettingsChange(uiSettings.copy(monetEnabled = enabled))
-                    showSnackbar("Monet 动态取色为占位功能，敬请期待")
                 },
                 onBack = { navController.pop() }
             )
