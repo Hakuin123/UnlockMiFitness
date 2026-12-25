@@ -646,6 +646,7 @@ private fun UnlockMiFitnessApp(
                 targetAppInfo = targetAppInfo,
                 moduleVersionDisplay = moduleVersionDisplay,
                 snackbarHostState = snackbarHostState,
+                onShowMessage = showSnackbar,
                 onBack = { navController.pop() }
             )
         }

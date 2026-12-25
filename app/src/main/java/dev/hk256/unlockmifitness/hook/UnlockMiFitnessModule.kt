@@ -4,11 +4,13 @@ import android.app.ActivityManager
 import android.app.Application
 import android.app.NotificationManager
 import android.content.BroadcastReceiver
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.SharedPreferences
 import android.database.ContentObserver
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
@@ -19,7 +21,9 @@ import android.os.SystemClock
 import android.provider.Settings
 import android.util.Log
 import android.view.View
+import dev.hk256.unlockmifitness.common.DiagnosticsContract
 import dev.hk256.unlockmifitness.common.PrefsContract
+import dev.hk256.unlockmifitness.common.WearableDiagnosticsSnapshot
 import io.github.libxposed.api.XposedInterface
 import io.github.libxposed.api.XposedModule
 import io.github.libxposed.api.XposedModuleInterface
@@ -29,6 +33,8 @@ import java.lang.reflect.Field
 import java.lang.reflect.Method
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
+import java.util.concurrent.ScheduledExecutorService
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
@@ -48,6 +54,7 @@ class UnlockMiFitnessModule() : XposedModule() {
     private val suppressInitForegroundResetDepth = ThreadLocal<Int>()
     private val inGetDeviceZenRulesDepth = ThreadLocal<Int>()
     private val ignoreBatteryOptScopeDepth = ThreadLocal<Int>()
+    private val bypassRomGuard = ThreadLocal<Boolean>()
 
     // B2 勿扰双向同步运行态：防重复注册、防手环与手机互相触发乒乓回环、以及热重载时干净释放资源
     private val zenListenerRegistered = AtomicBoolean(false)
@@ -72,6 +79,22 @@ class UnlockMiFitnessModule() : XposedModule() {
 
     @Volatile
     private var cachedRemotePrefs: SharedPreferences? = null
+
+    // 运行环境诊断上报通道状态：仅在宿主主进程生效，热重载时统一释放
+    private val diagnosticsLock = Any()
+    private val diagnosticsReceiverRegistered = AtomicBoolean(false)
+    @Volatile
+    private var diagnosticsUnloaded: Boolean = false
+    @Volatile
+    private var diagnosticsRegisteredAppRef: WeakReference<Application>? = null
+    @Volatile
+    private var diagnosticsRefreshReceiver: BroadcastReceiver? = null
+    @Volatile
+    private var diagnosticsExecutor: ScheduledExecutorService? = null
+    @Volatile
+    private var lastDiagnosticsReportElapsedMs: Long = 0L
+    @Volatile
+    private var lastObservedAppCapabilities: Int? = null
 
     override fun onModuleLoaded(param: XposedModuleInterface.ModuleLoadedParam) {
         if (param.isSystemServer) {
@@ -101,8 +124,11 @@ class UnlockMiFitnessModule() : XposedModule() {
         suppressInitForegroundResetDepth.remove()
         inGetDeviceZenRulesDepth.remove()
         ignoreBatteryOptScopeDepth.remove()
+        bypassRomGuard.remove()
         unregisterZenModeBridge()
+        unregisterDiagnosticsBridge()
         nativeZenSyncRomSupported = null
+        lastObservedAppCapabilities = null
         cachedRemotePrefs = null
         return true
     }
@@ -126,6 +152,7 @@ class UnlockMiFitnessModule() : XposedModule() {
         installSleepSnoreHooks(classLoader)
         installZenModeSyncHooks(classLoader)
         installPurifyHooks(classLoader)
+        installDiagnosticsHooks(classLoader, processName)
         log(Log.INFO, TAG, "进程 $processName 的解锁与净化钩子挂载完毕")
     }
 
@@ -140,6 +167,9 @@ class UnlockMiFitnessModule() : XposedModule() {
                 .setId("guard_rom_is_xiaomi")
                 .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
                 .intercept { chain ->
+                    if (bypassRomGuard.get() == true) {
+                        return@intercept chain.proceed()
+                    }
                     if ((xiaomiScopeDepth.get() ?: 0) > 0 ||
                         isFeatureEnabled(PrefsContract.KEY_FORCE_GLOBAL_XIAOMI, defaultValue = false)
                     ) {
@@ -1623,7 +1653,378 @@ class UnlockMiFitnessModule() : XposedModule() {
         } else {
             bits and ZEN_RULE_SYNC_CAPABILITY_BIT.inv()
         }
+        lastObservedAppCapabilities = bits
         return bits
+    }
+
+    /**
+     * 挂载穿戴设备能力与云端特征的只读诊断上报钩子（仅在宿主主进程生效）：
+     * 1. 在 MainActivity.onResume 时节流触发后台采集；
+     * 2. 注册刷新广播接收器，响应模块「运行环境」页面的手动刷新请求。
+     */
+    private fun installDiagnosticsHooks(classLoader: ClassLoader, processName: String) {
+        if (processName != PrefsContract.TARGET_PACKAGE) {
+            return
+        }
+        synchronized(diagnosticsLock) {
+            diagnosticsUnloaded = false
+        }
+
+        hookSafely("Diag:MainActivity.onResume") {
+            val mainActivityClass = Class.forName(
+                "com.xiaomi.fitness.main.MainActivity",
+                false,
+                classLoader
+            )
+            val onResumeMethod = findMethodUpHierarchy(mainActivityClass, "onResume")
+            hook(onResumeMethod)
+                .setId("diag_main_on_resume")
+                .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                .intercept { chain ->
+                    val result = chain.proceed()
+                    if (mainActivityClass.isInstance(chain.thisObject)) {
+                        scheduleDiagnosticsReport(classLoader, processName, force = false)
+                    }
+                    result
+                }
+        }
+
+        // 宿主后台保活进程未打开首页时，也延迟尝试注册刷新广播接收器并上报一次初始快照
+        try {
+            obtainDiagnosticsExecutor().schedule(
+                {
+                    try {
+                        if (diagnosticsUnloaded) return@schedule
+                        ensureDiagnosticsRefreshReceiver(classLoader, processName)
+                        scheduleDiagnosticsReport(classLoader, processName, force = false)
+                    } catch (t: Throwable) {
+                        log(Log.WARN, TAG, "诊断初始化任务异常", t)
+                    }
+                },
+                DIAG_INIT_DELAY_MS,
+                TimeUnit.MILLISECONDS
+            )
+        } catch (t: Throwable) {
+            log(Log.WARN, TAG, "调度诊断初始化任务失败", t)
+        }
+    }
+
+    private fun obtainDiagnosticsExecutor(): ScheduledExecutorService {
+        diagnosticsExecutor?.takeIf { !it.isShutdown }?.let { return it }
+        synchronized(diagnosticsLock) {
+            diagnosticsExecutor?.takeIf { !it.isShutdown }?.let { return it }
+            return Executors.newSingleThreadScheduledExecutor { runnable ->
+                Thread(runnable, "UnlockMiFitness-Diag").apply { isDaemon = true }
+            }.also { diagnosticsExecutor = it }
+        }
+    }
+
+    private fun ensureDiagnosticsRefreshReceiver(classLoader: ClassLoader, processName: String) {
+        synchronized(diagnosticsLock) {
+            if (diagnosticsUnloaded || diagnosticsReceiverRegistered.get()) {
+                return
+            }
+            val app = resolveHostApplication(classLoader) ?: return
+            val receiver = object : BroadcastReceiver() {
+                override fun onReceive(context: Context?, intent: Intent?) {
+                    if (intent?.action != DiagnosticsContract.ACTION_REQUEST_REFRESH) {
+                        return
+                    }
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                        if (sentFromPackage != DiagnosticsContract.MODULE_PACKAGE) {
+                            return
+                        }
+                    }
+                    scheduleDiagnosticsReport(classLoader, processName, force = true)
+                }
+            }
+            val registered = runCatching {
+                val filter = IntentFilter(DiagnosticsContract.ACTION_REQUEST_REFRESH)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    app.registerReceiver(receiver, filter, Context.RECEIVER_EXPORTED)
+                } else {
+                    @Suppress("UnspecifiedRegisterReceiverFlag")
+                    app.registerReceiver(receiver, filter)
+                }
+                true
+            }.getOrDefault(false)
+
+            if (registered) {
+                diagnosticsRegisteredAppRef = WeakReference(app)
+                diagnosticsRefreshReceiver = receiver
+                diagnosticsReceiverRegistered.set(true)
+            }
+        }
+    }
+
+    private fun unregisterDiagnosticsBridge() {
+        synchronized(diagnosticsLock) {
+            diagnosticsUnloaded = true
+            diagnosticsExecutor?.shutdownNow()
+            diagnosticsExecutor = null
+            val app = diagnosticsRegisteredAppRef?.get()
+            val receiver = diagnosticsRefreshReceiver
+            if (app != null && receiver != null) {
+                try {
+                    app.unregisterReceiver(receiver)
+                } catch (_: Throwable) {
+                    // 热重载注销时忽略已注销异常
+                }
+            }
+            diagnosticsRefreshReceiver = null
+            diagnosticsRegisteredAppRef = null
+            diagnosticsReceiverRegistered.set(false)
+            lastDiagnosticsReportElapsedMs = 0L
+        }
+    }
+
+    private fun scheduleDiagnosticsReport(
+        classLoader: ClassLoader,
+        processName: String,
+        force: Boolean
+    ) {
+        if (diagnosticsUnloaded) return
+        val now = SystemClock.elapsedRealtime()
+        val minInterval = if (force) DIAG_FORCE_DEBOUNCE_MS else DIAG_REPORT_THROTTLE_MS
+        if (lastDiagnosticsReportElapsedMs > 0L && (now - lastDiagnosticsReportElapsedMs) < minInterval) {
+            return
+        }
+        val delayMs = if (force) 0L else DIAG_RESUME_DELAY_MS
+        try {
+            obtainDiagnosticsExecutor().schedule(
+                {
+                    try {
+                        if (diagnosticsUnloaded) return@schedule
+                        ensureDiagnosticsRefreshReceiver(classLoader, processName)
+                        val execNow = SystemClock.elapsedRealtime()
+                        if (lastDiagnosticsReportElapsedMs > 0L &&
+                            (execNow - lastDiagnosticsReportElapsedMs) < minInterval
+                        ) {
+                            return@schedule
+                        }
+                        val app = resolveHostApplication(classLoader) ?: return@schedule
+                        val snapshot = collectDiagnosticsSnapshot(classLoader, processName, app)
+                        if (pushDiagnosticsSnapshot(app, snapshot)) {
+                            lastDiagnosticsReportElapsedMs = SystemClock.elapsedRealtime()
+                        }
+                    } catch (t: Throwable) {
+                        log(Log.WARN, TAG, "采集或上报穿戴设备诊断快照失败", t)
+                    }
+                },
+                delayMs,
+                TimeUnit.MILLISECONDS
+            )
+        } catch (t: Throwable) {
+            log(Log.WARN, TAG, "调度穿戴设备诊断上报失败", t)
+        }
+    }
+
+    private fun collectDiagnosticsSnapshot(
+        classLoader: ClassLoader,
+        processName: String,
+        app: Application
+    ): WearableDiagnosticsSnapshot {
+        // 绕过本模块自身的 RomUtils.isXiaomi() 钩子，采集真实原生 ROM 判定结果
+        val romIsXiaomi = runCatching {
+            bypassRomGuard.set(true)
+            try {
+                val romUtilsClass = Class.forName(
+                    "com.xiaomi.fitness.common.utils.RomUtils",
+                    false,
+                    classLoader
+                )
+                romUtilsClass.getDeclaredMethod("isXiaomi").apply { isAccessible = true }.invoke(null) as? Boolean
+            } finally {
+                bypassRomGuard.remove()
+            }
+        }.getOrNull()
+
+        val nativeZenSyncRom = runCatching { isNativeZenSyncRom(app) }.getOrNull()
+
+        val appCapabilities = runCatching {
+            val coreCapClass = Class.forName(
+                "com.xiaomi.wearable.core.CapabilityManager",
+                false,
+                classLoader
+            )
+            val method = coreCapClass.getDeclaredMethod("getAppCapabilities").apply { isAccessible = true }
+            val instance = runCatching {
+                coreCapClass.getDeclaredField("INSTANCE").apply { isAccessible = true }.get(null)
+            }.getOrNull()
+            method.invoke(instance) as? Int
+        }.getOrNull() ?: lastObservedAppCapabilities
+
+        val manager = resolveWearableDeviceManager(classLoader)
+        val connected = runCatching {
+            manager?.javaClass?.getMethod("isConnected")?.invoke(manager) as? Boolean
+        }.getOrNull() ?: false
+
+        val model = runCatching {
+            manager?.javaClass?.getMethod("getCurrentDeviceModel")?.invoke(manager)
+        }.getOrNull()
+
+        if (model == null) {
+            return WearableDiagnosticsSnapshot(
+                capturedAtMs = System.currentTimeMillis(),
+                processName = processName,
+                romIsXiaomi = romIsXiaomi,
+                nativeZenSyncRom = nativeZenSyncRom,
+                appCapabilities = appCapabilities,
+                hasDevice = false,
+                deviceConnected = connected,
+                deviceName = null,
+                deviceModel = null,
+                productName = null,
+                firmwareVersion = null,
+                deviceDid = null,
+                isWearOs = null,
+                capV1 = null,
+                capV2 = null,
+                capV3 = null,
+                features = emptyList()
+            )
+        }
+
+        val did = runCatching { model.javaClass.getMethod("getDid").invoke(model) as? String }.getOrNull()
+        val deviceName = runCatching { model.javaClass.getMethod("getName").invoke(model) as? String }.getOrNull()
+        val deviceModel = runCatching { model.javaClass.getMethod("getModel").invoke(model) as? String }.getOrNull()
+        val product = runCatching { model.javaClass.getMethod("getProduct").invoke(model) }.getOrNull()
+        val productName = runCatching {
+            product?.javaClass?.getMethod("getProductName")?.invoke(product) as? String
+        }.getOrNull()
+        val firmwareVersion = runCatching {
+            val extClass = Class.forName(
+                "com.xiaomi.fitness.device.manager.DeviceModelExtKt",
+                false,
+                classLoader
+            )
+            val method = extClass.declaredMethods.firstOrNull {
+                it.name == "getFirmwareVersion" &&
+                    it.parameterCount == 1 &&
+                    it.parameterTypes[0].isInstance(model)
+            }?.apply { isAccessible = true }
+            method?.invoke(null, model) as? String
+        }.getOrNull()
+
+        val isWearOs = runCatching {
+            if (product == null) return@runCatching null
+            val extClass = Class.forName(
+                "com.xiaomi.fitness.device.manager.export.DeviceModelExtKt",
+                false,
+                classLoader
+            )
+            val method = extClass.declaredMethods.firstOrNull {
+                it.name == "isWearOS" &&
+                    it.parameterCount == 1 &&
+                    it.parameterTypes[0].isInstance(product)
+            }?.apply { isAccessible = true }
+            method?.invoke(null, product) as? Boolean
+        }.getOrNull()
+
+        val capV1 = runCatching {
+            model.javaClass.getMethod("getDeviceCapability").invoke(model) as? Int
+        }.getOrNull() ?: runCatching {
+            if (manager == null || did.isNullOrEmpty()) return@runCatching null
+            manager.javaClass.getMethod("getDeviceCapability", String::class.java).invoke(manager, did) as? Int
+        }.getOrNull()
+
+        val capV2 = runCatching {
+            model.javaClass.getMethod("getDeviceCapabilityV2").invoke(model) as? Int
+        }.getOrNull() ?: runCatching {
+            if (manager == null || did.isNullOrEmpty()) return@runCatching null
+            manager.javaClass.getMethod("getDeviceCapabilityV2", String::class.java).invoke(manager, did) as? Int
+        }.getOrNull()
+
+        val capV3 = runCatching {
+            model.javaClass.getMethod("getDeviceCapabilityV3").invoke(model) as? Long
+        }.getOrNull() ?: runCatching {
+            if (manager == null || did.isNullOrEmpty()) return@runCatching null
+            manager.javaClass.getMethod("getDeviceCapabilityV3", String::class.java).invoke(manager, did) as? Long
+        }.getOrNull()
+
+        val features = runCatching {
+            val rawList = product?.javaClass?.getMethod("getFeatures")?.invoke(product) as? Collection<*>
+            rawList?.mapNotNull { (it as? String)?.trim()?.takeIf { s -> s.isNotEmpty() } }
+                ?.distinct()
+                ?: emptyList()
+        }.getOrDefault(emptyList())
+
+        return WearableDiagnosticsSnapshot(
+            capturedAtMs = System.currentTimeMillis(),
+            processName = processName,
+            romIsXiaomi = romIsXiaomi,
+            nativeZenSyncRom = nativeZenSyncRom,
+            appCapabilities = appCapabilities,
+            hasDevice = true,
+            deviceConnected = connected,
+            deviceName = deviceName,
+            deviceModel = deviceModel,
+            productName = productName,
+            firmwareVersion = firmwareVersion,
+            deviceDid = did,
+            isWearOs = isWearOs,
+            capV1 = capV1,
+            capV2 = capV2,
+            capV3 = capV3,
+            features = features
+        )
+    }
+
+    private fun pushDiagnosticsSnapshot(
+        app: Application,
+        snapshot: WearableDiagnosticsSnapshot
+    ): Boolean {
+        val payload = snapshot.toJson()
+        val providerOk = runCatching {
+            val extras = Bundle(1).apply {
+                putString(DiagnosticsContract.EXTRA_PAYLOAD, payload)
+            }
+            val result = app.contentResolver.call(
+                Uri.parse(DiagnosticsContract.PROVIDER_URI),
+                DiagnosticsContract.METHOD_REPORT_SNAPSHOT,
+                null,
+                extras
+            )
+            result?.getBoolean(DiagnosticsContract.RESULT_OK, false) == true
+        }.getOrDefault(false)
+
+        if (providerOk) {
+            return true
+        }
+
+        // Android 11+ 包可见性受限时，降级通过显式 ComponentName 广播送达模块端；
+        // API 34+ 显式开启身份共享，确保模块端 BroadcastReceiver.getSentFromPackage() 可校验来源为 com.mi.health
+        return runCatching {
+            val intent = Intent(DiagnosticsContract.ACTION_REPORT_SNAPSHOT).apply {
+                component = ComponentName(
+                    DiagnosticsContract.MODULE_PACKAGE,
+                    DiagnosticsContract.RECEIVER_CLASS_NAME
+                )
+                putExtra(DiagnosticsContract.EXTRA_PAYLOAD, payload)
+                addFlags(Intent.FLAG_INCLUDE_STOPPED_PACKAGES)
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                val options = android.app.BroadcastOptions.makeBasic()
+                    .setShareIdentityEnabled(true)
+                    .toBundle()
+                app.sendBroadcast(intent, null, options)
+            } else {
+                app.sendBroadcast(intent)
+            }
+            true
+        }.getOrDefault(false)
+    }
+
+    private fun findMethodUpHierarchy(clazz: Class<*>, methodName: String, vararg paramTypes: Class<*>): Method {
+        var current: Class<*>? = clazz
+        while (current != null) {
+            val found = runCatching { current.getDeclaredMethod(methodName, *paramTypes) }.getOrNull()
+            if (found != null) {
+                return found
+            }
+            current = current.superclass
+        }
+        throw NoSuchMethodException("${clazz.name}#$methodName")
     }
 
     private fun isHostAppInForeground(classLoader: ClassLoader): Boolean {
@@ -1750,5 +2151,9 @@ class UnlockMiFitnessModule() : XposedModule() {
         private const val RN_PATH_BANNER_LIST = "/ops/v1/resource/banner_list"
         private const val TAB_ITEM_TYPE_SYSTEM_SETTINGS = 9
         private const val TAB_ITEM_TYPE_KEEP_ALIVE = 112
+        private const val DIAG_INIT_DELAY_MS = 3000L
+        private const val DIAG_RESUME_DELAY_MS = 1200L
+        private const val DIAG_REPORT_THROTTLE_MS = 15_000L
+        private const val DIAG_FORCE_DEBOUNCE_MS = 1000L
     }
 }

@@ -1,5 +1,7 @@
 package dev.hk256.unlockmifitness.ui
 
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
@@ -23,6 +25,7 @@ import androidx.compose.foundation.layout.displayCutout
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
@@ -31,7 +34,9 @@ import androidx.compose.foundation.layout.systemBars
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.BugReport
@@ -46,6 +51,7 @@ import androidx.compose.material.icons.rounded.SystemUpdate
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
@@ -70,11 +76,14 @@ import androidx.compose.ui.layout.positionInWindow
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import dev.hk256.unlockmifitness.common.DiagnosticsContract
 import dev.hk256.unlockmifitness.common.PrefsContract
+import dev.hk256.unlockmifitness.common.WearableDiagnosticsSnapshot
 import dev.hk256.unlockmifitness.ui.effect.BgEffectBackground
 import dev.hk256.unlockmifitness.ui.effect.ColorBlendToken
 import dev.hk256.unlockmifitness.ui.effect.isOs3ShaderSupported
@@ -266,9 +275,19 @@ internal fun EnvironmentInfoScreen(
     targetAppInfo: TargetAppInfo?,
     moduleVersionDisplay: String,
     snackbarHostState: SnackbarHostState,
+    onShowMessage: (String) -> Unit,
     onBack: () -> Unit
 ) {
+    val context = LocalContext.current
     val scrollBehavior = MiuixScrollBehavior()
+    val diagnosticsSnapshot by DiagnosticsStore.snapshot.collectAsState()
+    var showFeaturesDialog by remember { mutableStateOf(false) }
+
+    LaunchedEffect(Unit) {
+        DiagnosticsStore.ensureLoaded(context)
+        DiagnosticsStore.requestHostRefresh(context)
+    }
+
     val frameworkDisplay = when (connectionState) {
         FrameworkConnectionState.Checking -> "检测中"
         is FrameworkConnectionState.Connected ->
@@ -281,13 +300,14 @@ internal fun EnvironmentInfoScreen(
             if (connectionState.remotePrefs != null) "已启用" else "框架不支持"
         FrameworkConnectionState.Disconnected -> "不可用"
     }
+    val hostVersionDisplay = targetAppInfo?.versionDisplay ?: "未安装"
     val hostTargetSdk = targetAppInfo?.targetSdk?.let { "API $it" } ?: "未知"
     val deviceDisplay = "${Build.BRAND} ${Build.MODEL}"
     val androidDisplay = "Android ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT})"
 
     val hostRows = listOf(
         "客户端包名" to PrefsContract.TARGET_PACKAGE,
-        "客户端版本" to (targetAppInfo?.versionDisplay ?: "未安装"),
+        "客户端版本" to hostVersionDisplay,
         "Target SDK" to hostTargetSdk
     )
     val runtimeRows = listOf(
@@ -297,6 +317,52 @@ internal fun EnvironmentInfoScreen(
         "当前设备" to deviceDisplay,
         "系统版本" to androidDisplay
     )
+
+    val snapshot = diagnosticsSnapshot
+    val hostSnapshotRows = remember(snapshot) {
+        if (snapshot == null) {
+            emptyList()
+        } else {
+            buildList {
+                add("采集时间" to DiagnosticsContract.formatTimestamp(snapshot.capturedAtMs))
+                add("上报进程" to snapshot.processName)
+                add("RomUtils.isXiaomi" to formatTriState(snapshot.romIsXiaomi))
+                add("原生 HyperOS 勿扰同步" to formatTriState(snapshot.nativeZenSyncRom))
+                add("App 能力位" to DiagnosticsContract.formatIntHex(snapshot.appCapabilities))
+                if (!snapshot.hasDevice) {
+                    add("当前穿戴设备" to "未检测到已绑定设备")
+                } else {
+                    add("设备名称" to (snapshot.deviceName ?: snapshot.productName ?: "未知"))
+                    if (!snapshot.deviceName.isNullOrBlank() &&
+                        !snapshot.productName.isNullOrBlank() &&
+                        snapshot.productName != snapshot.deviceName
+                    ) {
+                        add("产品名称" to snapshot.productName)
+                    }
+                    add("设备型号" to (snapshot.deviceModel ?: "未知"))
+                    add("固件版本" to (snapshot.firmwareVersion ?: "未知"))
+                    add("连接状态" to if (snapshot.deviceConnected) "已连接" else "未连接")
+                    add("WearOS 设备" to formatTriState(snapshot.isWearOs))
+                    add("设备 DID" to DiagnosticsContract.maskDid(snapshot.deviceDid))
+                }
+            }
+        }
+    }
+
+    val capabilityRows = remember(snapshot) {
+        if (snapshot == null || !snapshot.hasDevice) {
+            emptyList()
+        } else {
+            listOf(
+                "Cap V1" to DiagnosticsContract.formatIntHex(snapshot.capV1),
+                "Cap V2" to DiagnosticsContract.formatIntHex(snapshot.capV2),
+                "Cap V3" to DiagnosticsContract.formatLongHex(snapshot.capV3),
+                "V3 bit4（勿扰规则同步）" to if (snapshot.supportsZenRuleSyncV3) "支持" else "不支持",
+                "云端 quiet_mode 特征" to if (snapshot.supportsQuietModeFeature) "支持" else "不支持",
+                "勿扰同步能力判定" to snapshot.zenSyncCapabilitySummary()
+            )
+        }
+    }
 
     Scaffold(
         modifier = Modifier.fillMaxSize(),
@@ -347,8 +413,202 @@ internal fun EnvironmentInfoScreen(
                     KeyValueListCard(rows = runtimeRows)
                 }
             }
+
+            item(key = "wearable_snapshot_section") {
+                Column(modifier = Modifier.fillMaxWidth()) {
+                    SmallTitle(
+                        text = "宿主注入与穿戴设备",
+                        insideMargin = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
+                    )
+                    if (snapshot == null) {
+                        Card(
+                            modifier = Modifier.fillMaxWidth(),
+                            insideMargin = PaddingValues(16.dp)
+                        ) {
+                            Text(
+                                text = "尚未收到小米运动健康上报的设备快照。请确认模块已在 LSPosed 中勾选并生效，打开小米运动健康首页后再点击下方「刷新诊断数据」。",
+                                style = MiuixTheme.textStyles.body2,
+                                color = MiuixTheme.colorScheme.onSurfaceVariantSummary
+                            )
+                        }
+                    } else {
+                        KeyValueListCard(rows = hostSnapshotRows)
+                    }
+                }
+            }
+
+            if (snapshot != null && snapshot.hasDevice) {
+                item(key = "wearable_capabilities_section") {
+                    Column(modifier = Modifier.fillMaxWidth()) {
+                        SmallTitle(
+                            text = "穿戴设备能力位与云端特征",
+                            insideMargin = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
+                        )
+                        Card(
+                            modifier = Modifier.fillMaxWidth(),
+                            insideMargin = PaddingValues(0.dp)
+                        ) {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 16.dp, vertical = 6.dp)
+                            ) {
+                                capabilityRows.forEachIndexed { index, (label, value) ->
+                                    EnvironmentInfoRow(label = label, value = value)
+                                    if (index < capabilityRows.lastIndex) {
+                                        HorizontalDivider()
+                                    }
+                                }
+                            }
+                            HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
+                            ArrowPreference(
+                                title = "云端下发特征列表",
+                                summary = if (snapshot.features.isEmpty()) {
+                                    "当前未获取到特征列表"
+                                } else {
+                                    "共 ${snapshot.features.size} 项，点击查看完整列表"
+                                },
+                                onClick = { showFeaturesDialog = true }
+                            )
+                        }
+                    }
+                }
+            }
+
+            item(key = "diagnostics_actions") {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = 4.dp),
+                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    TextButton(
+                        text = "刷新诊断数据",
+                        onClick = {
+                            DiagnosticsStore.reloadFromDisk(context)
+                            DiagnosticsStore.requestHostRefresh(context)
+                            onShowMessage("已请求刷新，如未更新请打开小米运动健康首页")
+                        },
+                        modifier = Modifier.weight(1f)
+                    )
+                    TextButton(
+                        text = "复制诊断报告",
+                        onClick = {
+                            val report = buildEnvironmentReportText(
+                                snapshot = snapshot,
+                                moduleVersion = moduleVersionDisplay,
+                                hostVersion = hostVersionDisplay,
+                                frameworkDisplay = frameworkDisplay,
+                                deviceDisplay = deviceDisplay,
+                                androidDisplay = androidDisplay
+                            )
+                            copyTextToClipboard(context, "UnlockMiFitness 诊断报告", report)
+                            onShowMessage("已复制运行环境诊断报告")
+                        },
+                        modifier = Modifier.weight(1f),
+                        colors = ButtonDefaults.textButtonColorsPrimary()
+                    )
+                }
+            }
+        }
+
+        val features = snapshot?.features.orEmpty()
+        OverlayDialog(
+            show = showFeaturesDialog,
+            title = "云端下发特征列表 (${features.size})",
+            onDismissRequest = { showFeaturesDialog = false }
+        ) {
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 320.dp)
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(MiuixTheme.colorScheme.surfaceContainer)
+                        .verticalScroll(rememberScrollState())
+                        .padding(12.dp)
+                ) {
+                    Text(
+                        text = if (features.isEmpty()) {
+                            "未获取到云端特征列表"
+                        } else {
+                            features.joinToString("\n")
+                        },
+                        style = MiuixTheme.textStyles.body2.copy(fontFamily = FontFamily.Monospace),
+                        color = MiuixTheme.colorScheme.onSurface
+                    )
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    TextButton(
+                        text = "关闭",
+                        onClick = { showFeaturesDialog = false },
+                        modifier = Modifier.weight(1f)
+                    )
+                    TextButton(
+                        text = "复制全部",
+                        onClick = {
+                            copyTextToClipboard(
+                                context,
+                                "云端下发特征列表",
+                                features.joinToString(", ")
+                            )
+                            showFeaturesDialog = false
+                            onShowMessage("已复制云端特征列表")
+                        },
+                        enabled = features.isNotEmpty(),
+                        modifier = Modifier.weight(1f),
+                        colors = ButtonDefaults.textButtonColorsPrimary()
+                    )
+                }
+            }
         }
     }
+}
+
+private fun formatTriState(value: Boolean?): String = when (value) {
+    true -> "是"
+    false -> "否"
+    null -> "未知"
+}
+
+private fun buildEnvironmentReportText(
+    snapshot: WearableDiagnosticsSnapshot?,
+    moduleVersion: String,
+    hostVersion: String,
+    frameworkDisplay: String,
+    deviceDisplay: String,
+    androidDisplay: String
+): String {
+    if (snapshot != null) {
+        return snapshot.buildReportText(
+            moduleVersion = moduleVersion,
+            hostVersion = hostVersion,
+            frameworkDisplay = frameworkDisplay,
+            deviceDisplay = deviceDisplay,
+            androidDisplay = androidDisplay
+        )
+    }
+    return buildString {
+        appendLine("=== UnlockMiFitness 运行环境诊断报告 ===")
+        appendLine("模块版本: $moduleVersion")
+        appendLine("宿主版本: $hostVersion")
+        appendLine("Xposed 框架: $frameworkDisplay")
+        appendLine("手机设备: $deviceDisplay")
+        appendLine("系统版本: $androidDisplay")
+        appendLine()
+        appendLine("宿主设备快照: 尚未收到上报数据")
+    }.trimEnd()
+}
+
+private fun copyTextToClipboard(context: Context, label: String, text: String) {
+    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return
+    cm.setPrimaryClip(ClipData.newPlainText(label, text))
 }
 
 @Composable
@@ -378,12 +638,14 @@ private fun EnvironmentInfoRow(label: String, value: String) {
     ) {
         Text(
             text = label,
+            modifier = Modifier.weight(0.42f, fill = false),
             style = MiuixTheme.textStyles.body2,
             color = colors.onSurfaceVariantSummary
         )
         Spacer(modifier = Modifier.width(12.dp))
         Text(
             text = value,
+            modifier = Modifier.weight(0.58f),
             style = MiuixTheme.textStyles.body2,
             fontWeight = FontWeight.Medium,
             color = colors.onSurface,
